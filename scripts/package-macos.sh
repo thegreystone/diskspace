@@ -108,19 +108,45 @@ fi
 
 dmg_path="$output_dir/$dmg_name"
 rm -f "$dmg_path"
-dmg_root=$(mktemp -d "${TMPDIR:-/tmp}/diskspace-dmg.XXXXXX")
-trap 'rm -rf "$dmg_root"' EXIT
-cp -R "$bundle" "$dmg_root/"
-ln -s /Applications "$dmg_root/Applications"
+dmg_work=$(mktemp -d "${TMPDIR:-/tmp}/diskspace-dmg.XXXXXX")
+trap 'rm -rf "$dmg_work"' EXIT
 
-# hdiutil's auto-sizing for -srcfolder can underestimate APFS container overhead on
-# macOS 15 and fail with "No space left on device" while copying the native image.
-# Size the image explicitly from apparent file sizes with headroom; UDZO compresses
-# the unused blocks away.
-content_bytes=$(find "$dmg_root" -type f -exec stat -f '%z' {} + | awk '{sum += $1} END {print sum + 0}')
-dmg_size_mb=$(( (content_bytes + 1048575) / 1048576 + 64 ))
+# Locate dmgbuild (installed on PATH, passed via DMGBUILD, or cached in a small venv).
+dmgbuild_bin="${DMGBUILD:-}"
+if [[ -z "$dmgbuild_bin" ]] && command -v dmgbuild >/dev/null 2>&1; then
+    dmgbuild_bin=$(command -v dmgbuild)
+fi
+if [[ -z "$dmgbuild_bin" ]]; then
+    dmgbuild_venv="${XDG_CACHE_HOME:-$HOME/.cache}/diskspace/dmgbuild-venv"
+    dmgbuild_bin="$dmgbuild_venv/bin/dmgbuild"
+    if [[ ! -x "$dmgbuild_bin" ]]; then
+        echo "Bootstrapping dmgbuild in $dmgbuild_venv..."
+        python3 -m venv "$dmgbuild_venv"
+        "$dmgbuild_venv/bin/pip" install --quiet "dmgbuild==1.6.5"
+    fi
+fi
 
-hdiutil create -volname "$app_name" -srcfolder "$dmg_root" -size "${dmg_size_mb}m" -ov -format UDZO "$dmg_path"
+# Build a multi-representation Retina TIFF (624x416 @ 72 DPI + 1248x832 @ 144 DPI)
+# from the single @2x PNG asset checked into the repository.
+bg_2x="$repo_root/src/macos/assets/dmg-background@2x.png"
+bg_1x="$dmg_work/dmg-background.png"
+bg_tiff="$dmg_work/dmg-background.tiff"
+sips -z 416 624 -s dpiWidth 72 -s dpiHeight 72 "$bg_2x" --out "$bg_1x" >/dev/null
+tiffutil -cathidpicheck "$bg_1x" "$bg_2x" -out "$bg_tiff" >/dev/null
+
+# Size the temporary read-write image explicitly from apparent file sizes with headroom
+# (HFS+ metadata + background TIFF + icon); UDZO compresses the unused blocks away.
+content_bytes=$(find "$bundle" -type f -exec stat -f '%z' {} + | awk '{sum += $1} END {print sum + 0}')
+dmg_size_mb=$(( (content_bytes + 1048575) / 1048576 + 96 ))
+
+"$dmgbuild_bin" \
+    -s "$repo_root/src/macos/dmg-settings.py" \
+    -D "app=$bundle" \
+    -D "background=$bg_tiff" \
+    -D "icon=$repo_root/src/macos/assets/icon.icns" \
+    -D "size=${dmg_size_mb}M" \
+    "$app_name" \
+    "$dmg_path"
 
 if [[ "$sign_identity" != "-" ]]; then
     codesign --force --sign "$sign_identity" "$dmg_path"

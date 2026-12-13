@@ -94,6 +94,14 @@ jobs:
       # both happen on the maintainer's machine. See docs/DEVGUIDE.md
       # § Signing Windows artifacts.
 
+      - name: Install dmgbuild (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dmgbuild-venv"
+          "$RUNNER_TEMP/dmgbuild-venv/bin/pip" install --quiet dmgbuild==1.6.5
+          echo "$RUNNER_TEMP/dmgbuild-venv/bin" >> "$GITHUB_PATH"
+
       - name: Assemble ad-hoc signed DMG (macOS dispatch)
         if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch'
         shell: bash
