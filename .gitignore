@@ -12,9 +12,10 @@ dependency-reduced-pom.xml
 *.jfr
 stdout.txt
 
-# Inno Setup output (installer build artifacts + staged binary)
+# Inno Setup output (installer build artifacts + staged binary + IDE plugin config)
 installer/Output/
 installer/diskspace.exe
+.build/
 
 # GraalVM / Gluon native-image
 target/**/*.exe
