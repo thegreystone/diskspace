@@ -143,7 +143,7 @@ class TrashTest {
 		Path trashRoot = tempDir.resolve("Trash");
 		FreedesktopTrash trash = new FreedesktopTrash(
 				() -> trashRoot, () -> LocalDateTime.of(2026, 12, 14, 22, 19, 0), false);
-		trash.ensureTrashStructure(trashRoot, 1000L);
+		trash.ensureTrashStructure(trashRoot, FreedesktopTrash.resolveDefaultEffectiveUid());
 		Path alreadyTrashed = Files.writeString(trashRoot.resolve("files/item.txt"), "x");
 
 		assertThrows(IOException.class, () -> trash.moveToTrash(alreadyTrashed));
