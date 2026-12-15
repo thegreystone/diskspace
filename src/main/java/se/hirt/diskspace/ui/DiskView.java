@@ -1018,8 +1018,29 @@ public final class DiskView {
 		cancelStagingButton.setOnAction(e -> stagedItems.clear());
 
 		deleteStagedButton = new Button(canMoveToTrash() ? "Move to " + trashName() + "…" : "Delete…");
-		deleteStagedButton.addEventFilter(MouseEvent.MOUSE_PRESSED,
-				e -> shiftHeldOnDeletePress = e.getButton() == MouseButton.PRIMARY && e.isShiftDown());
+		deleteStagedButton.addEventFilter(MouseEvent.MOUSE_PRESSED, e -> {
+			if (e.getButton() == MouseButton.PRIMARY) {
+				shiftHeldOnDeletePress = e.isShiftDown();
+			}
+		});
+		deleteStagedButton.addEventFilter(MouseEvent.MOUSE_RELEASED, e -> {
+			if (e.getButton() == MouseButton.PRIMARY) {
+				if (!deleteStagedButton.isArmed()) {
+					// Mouse was dragged outside the button before release: click is cancelled, clear stale Shift state.
+					shiftHeldOnDeletePress = false;
+				} else {
+					Platform.runLater(() -> shiftHeldOnDeletePress = false);
+				}
+			}
+		});
+		// Clear any cached mouse-press modifier before keyboard activation (e.g. Space / Enter on focused button)
+		// or when focus leaves the button.
+		deleteStagedButton.addEventFilter(KeyEvent.ANY, e -> shiftHeldOnDeletePress = false);
+		deleteStagedButton.focusedProperty().addListener((obs, wasFocused, isFocused) -> {
+			if (!isFocused) {
+				shiftHeldOnDeletePress = false;
+			}
+		});
 		deleteStagedButton.setOnAction(e -> {
 			boolean forcePermanent = shiftHeldOnDeletePress;
 			shiftHeldOnDeletePress = false;

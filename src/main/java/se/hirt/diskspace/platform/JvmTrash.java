@@ -32,11 +32,15 @@ import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
 import java.lang.foreign.Linker;
+import java.lang.foreign.MemoryLayout;
 import java.lang.foreign.MemorySegment;
+import java.lang.foreign.StructLayout;
 import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.VarHandle;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -65,9 +69,80 @@ final class JvmTrash {
 			return mac != null ? mac : Capabilities.Trash.NOOP;
 		}
 		if (os.contains("linux")) {
+			Capabilities.Trash ffmLinux = FfmLinuxTrash.tryCreate();
+			if (ffmLinux != null) {
+				return ffmLinux.isAvailable() ? ffmLinux : Capabilities.Trash.NOOP;
+			}
 			return FreedesktopTrash.INSTANCE.isAvailable() ? FreedesktopTrash.INSTANCE : Capabilities.Trash.NOOP;
 		}
 		return Capabilities.Trash.NOOP;
+	}
+
+	private static final class FfmLinuxTrash {
+		private static final int AT_FDCWD = -100;
+		private static final int RENAME_NOREPLACE = 1;
+		private static final int EEXIST = 17;
+		private static final int EINVAL = 22;
+		private static final int ENOSYS = 38;
+
+		private FfmLinuxTrash() {
+		}
+
+		static Capabilities.Trash tryCreate() {
+			try {
+				Linker linker = Linker.nativeLinker();
+				SymbolLookup libc = linker.defaultLookup();
+				MethodHandle geteuid = linker.downcallHandle(
+						libc.findOrThrow("geteuid"),
+						FunctionDescriptor.of(ValueLayout.JAVA_INT));
+
+				Linker.Option captureErrno = Linker.Option.captureCallState("errno");
+				StructLayout capturedLayout = Linker.Option.captureStateLayout();
+				VarHandle errnoHandle = capturedLayout.varHandle(MemoryLayout.PathElement.groupElement("errno"));
+				MethodHandle renameat2 = linker.downcallHandle(
+						libc.findOrThrow("renameat2"),
+						FunctionDescriptor.of(ValueLayout.JAVA_INT,
+								ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+								ValueLayout.JAVA_INT, ValueLayout.ADDRESS,
+								ValueLayout.JAVA_INT),
+						captureErrno);
+
+				return FreedesktopTrash.createNativeLinux(
+						() -> {
+							try {
+								return Integer.toUnsignedLong((int) geteuid.invokeExact());
+							} catch (Throwable t) {
+								return FreedesktopTrash.resolveDefaultEffectiveUid();
+							}
+						},
+						(src, dst) -> {
+							try (Arena arena = Arena.ofConfined()) {
+								MemorySegment captured = arena.allocate(capturedLayout);
+								MemorySegment cSrc = arena.allocateFrom(src.toString(), StandardCharsets.UTF_8);
+								MemorySegment cDst = arena.allocateFrom(dst.toString(), StandardCharsets.UTF_8);
+								int rc = (int) renameat2.invokeExact(captured,
+										AT_FDCWD, cSrc, AT_FDCWD, cDst, RENAME_NOREPLACE);
+								if (rc == 0) {
+									return true;
+								}
+								int err = (int) errnoHandle.get(captured, 0L);
+								if (err == EEXIST) {
+									throw new FileAlreadyExistsException(dst.toString());
+								}
+								if (err == EINVAL || err == ENOSYS) {
+									return false;
+								}
+								throw new IOException("renameat2 failed (errno=" + err + ")");
+							} catch (IOException e) {
+								throw e;
+							} catch (Throwable t) {
+								return false;
+							}
+						});
+			} catch (Throwable t) {
+				return null;
+			}
+		}
 	}
 
 	private static final class FfmWindowsTrash implements Capabilities.Trash {

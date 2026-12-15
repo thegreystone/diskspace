@@ -174,7 +174,7 @@ public final class Capabilities {
 			ELEVATION = Elevation.NOOP;
 			STORAGE_PROBE = StorageProbe.NOOP;
 			NATIVE_SCANNER_PROVIDER = null;
-			TRASH = FreedesktopTrash.INSTANCE;
+			TRASH = LinuxCapabilities.trash();
 		} else {
 			ELEVATION = Elevation.NOOP;
 			STORAGE_PROBE = StorageProbe.NOOP;

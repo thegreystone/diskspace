@@ -28,8 +28,13 @@
  */
 package se.hirt.diskspace.ui;
 
+import javafx.event.Event;
 import javafx.scene.control.Button;
 import javafx.scene.control.TableView;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyEvent;
+import javafx.scene.input.MouseButton;
+import javafx.scene.input.MouseEvent;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -231,6 +236,46 @@ class DiskViewTrashTest {
 				assertTrue(Files.exists(lockedFile));
 				assertEquals(300L, f.root.totalBytes());
 				assertEquals(1, staged.size(), "Failed item should remain staged for retry or permanent delete");
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void cancelledShiftMousePressDoesNotLeakIntoSubsequentKeyboardActivation() throws Exception {
+		Capabilities.Trash fakeTrash = new Capabilities.Trash() {
+			@Override
+			public boolean isAvailable() {
+				return true;
+			}
+		};
+
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir, fakeTrash)) {
+				Button btn = (Button) getField(f.view, "deleteStagedButton");
+
+				// 1. Shift + primary mouse press sets shiftHeldOnDeletePress = true:
+				Event.fireEvent(btn, new MouseEvent(MouseEvent.MOUSE_PRESSED, 4, 4, 4, 4,
+						MouseButton.PRIMARY, 1,
+						true, false, false, false,
+						true, false, false, true, false, false, null));
+				assertEquals(Boolean.TRUE, getField(f.view, "shiftHeldOnDeletePress"));
+
+				// 2. Drag outside / disarm button and release mouse: click is cancelled, cached Shift must clear:
+				btn.disarm();
+				Event.fireEvent(btn, new MouseEvent(MouseEvent.MOUSE_RELEASED, -20, -20, -20, -20,
+						MouseButton.PRIMARY, 1,
+						true, false, false, false,
+						false, false, false, true, false, false, null));
+				assertEquals(Boolean.FALSE, getField(f.view, "shiftHeldOnDeletePress"),
+						"Cancelled Shift-press must clear shiftHeldOnDeletePress on release");
+
+				// 3. Even if Shift state had somehow remained set, pressing Space without Shift clears it before fire:
+				setField(f.view, "shiftHeldOnDeletePress", true);
+				Event.fireEvent(btn, new KeyEvent(KeyEvent.KEY_PRESSED, " ", " ", KeyCode.SPACE,
+						false, false, false, false));
+				assertEquals(Boolean.FALSE, getField(f.view, "shiftHeldOnDeletePress"),
+						"Keyboard activation must clear cached mouse Shift modifier");
 			}
 			return null;
 		});
