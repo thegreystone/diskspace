@@ -55,6 +55,7 @@ import javafx.util.Duration;
 import se.hirt.diskspace.model.DirectoryNode;
 import se.hirt.diskspace.model.MacHiddenSpace;
 import se.hirt.diskspace.model.Volume;
+import se.hirt.diskspace.platform.Capabilities;
 import se.hirt.diskspace.scan.Scanner;
 import se.hirt.diskspace.ui.render.*;
 import se.hirt.diskspace.ui.theme.ColorScheme;
@@ -184,7 +185,9 @@ public final class DiskView {
 	private final BorderPane stagingPane;
 	private Button cancelStagingButton;
 	private Button deleteStagedButton;
+	private boolean shiftHeldOnDeletePress;
 	private volatile boolean deleting;
+	private final Capabilities.Trash trash;
 
 	/**
 	 * Self-contained visualisations. Each owns its own rendering, hit-testing, animation state, and hit-test cache;
@@ -318,8 +321,14 @@ public final class DiskView {
 
 	/** Initializes the view with a supplied scanner without starting a scan. */
 	DiskView(Volume target, ColorScheme initialScheme, Scanner scanner) {
+		this(target, initialScheme, scanner, Capabilities.TRASH);
+	}
+
+	/** Initializes the view with a supplied scanner and trash provider without starting a scan. */
+	DiskView(Volume target, ColorScheme initialScheme, Scanner scanner, Capabilities.Trash trash) {
 		this.target = target;
 		this.scheme = initialScheme;
+		this.trash = trash != null ? trash : Capabilities.Trash.NOOP;
 		// Build the resolver from the persisted coloring mode. New tabs honour the saved choice;
 		// the C keybinding can swap it later in this tab — see cycleColoringMode().
 		this.currentColoringMode = se.hirt.diskspace.settings.Settings.get().defaultColoringMode();
@@ -623,6 +632,17 @@ public final class DiskView {
 			if (!anyOverlayVisible() && !tableItems.isEmpty()) {
 				emitUserAction(isMac() ? "Cmd+A" : "Ctrl+A", "select-all");
 				table.getSelectionModel().selectAll();
+			}
+			e.consume();
+			return;
+		}
+		// Shift+Del permanently deletes staged items (or stages the current selection first and prompts for permanent
+		// deletion), bypassing the OS Trash / Recycle Bin.
+		if (e.getCode() == javafx.scene.input.KeyCode.DELETE && e.isShiftDown() && !e.isShortcutDown()
+				&& !e.isAltDown()) {
+			if (!anyOverlayVisible()) {
+				emitUserAction("Shift+Del", "delete-permanently");
+				handleShiftDeleteKey();
 			}
 			e.consume();
 			return;
@@ -997,8 +1017,18 @@ public final class DiskView {
 		cancelStagingButton = new Button("Cancel");
 		cancelStagingButton.setOnAction(e -> stagedItems.clear());
 
-		deleteStagedButton = new Button(canMoveToTrash() ? "Move to Trash…" : "Delete…");
-		deleteStagedButton.setOnAction(e -> confirmAndDelete());
+		deleteStagedButton = new Button(canMoveToTrash() ? "Move to " + trashName() + "…" : "Delete…");
+		deleteStagedButton.addEventFilter(MouseEvent.MOUSE_PRESSED,
+				e -> shiftHeldOnDeletePress = e.getButton() == MouseButton.PRIMARY && e.isShiftDown());
+		deleteStagedButton.setOnAction(e -> {
+			boolean forcePermanent = shiftHeldOnDeletePress;
+			shiftHeldOnDeletePress = false;
+			confirmAndDelete(forcePermanent);
+		});
+		if (canMoveToTrash()) {
+			Tooltip.install(deleteStagedButton, new Tooltip(
+					"Move staged items to " + trashName() + " (Shift-click or Shift+Del to delete permanently)"));
+		}
 
 		Region grow = new Region();
 		HBox.setHgrow(grow, javafx.scene.layout.Priority.ALWAYS);
@@ -1016,26 +1046,19 @@ public final class DiskView {
 
 	// ---- deletion --------------------------------------------------------
 
-	private static boolean canMoveToTrash() {
-		// Never touch java.awt.Desktop in a native-image build: ImageInfo.inImageRuntimeCode()
-		// folds to a compile-time constant so Substrate dead-strips AWT completely (avoiding
-		// AppKit clashes on macOS and AWT toolkit bloat everywhere).
-		if (org.graalvm.nativeimage.ImageInfo.inImageRuntimeCode())
-			return false;
-		// TODO(awt-free): replace AWT Desktop probe with per-platform checks (Finder/osascript on macOS,
-		// gio trash on Linux, SHFileOperation on Windows) so we don't initialize AWT on macOS at all.
-		try {
-			return java.awt.Desktop.isDesktopSupported() && java.awt.Desktop.getDesktop()
-					.isSupported(java.awt.Desktop.Action.MOVE_TO_TRASH);
-		} catch (Throwable t) {
-			return false;
-		}
+	private boolean canMoveToTrash() {
+		return trash.isAvailable();
 	}
 
-	private void confirmAndDelete() {
+	private String trashName() {
+		return trash.displayName();
+	}
+
+	private void confirmAndDelete(boolean forcePermanent) {
 		if (stagedItems.isEmpty() || deleting)
 			return;
-		boolean trash = canMoveToTrash();
+		boolean useTrash = !forcePermanent && canMoveToTrash();
+		String trashLabel = trashName();
 		long total = 0;
 		for (StagedItem si : stagedItems)
 			total += si.currentSize();
@@ -1049,13 +1072,16 @@ public final class DiskView {
 			body.append("\n… and ").append(stagedItems.size() - shown).append(" more");
 		}
 
+		int count = stagedItems.size();
+		String countStr = count + " item" + (count == 1 ? "" : "s") + " (" + humanSize(total) + ")";
+
 		Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
-		alert.setTitle(trash ? "Move to Trash" : "Delete permanently");
-		alert.setHeaderText(
-				(trash ? "Move " : "Permanently delete ") + stagedItems.size() + " item" + (stagedItems.size() == 1 ? ""
-						: "s") + " (" + humanSize(total) + ")?");
+		alert.setTitle(useTrash ? "Move to " + trashLabel : "Delete permanently");
+		alert.setHeaderText(useTrash
+				? "Move " + countStr + " to " + trashLabel + "?"
+				: "Permanently delete " + countStr + "? This cannot be undone.");
 		alert.setContentText(body.toString());
-		ButtonType go = new ButtonType(trash ? "Move to Trash" : "Delete",
+		ButtonType go = new ButtonType(useTrash ? "Move to " + trashLabel : "Delete Permanently",
 				javafx.scene.control.ButtonBar.ButtonData.OK_DONE);
 		alert.getButtonTypes().setAll(go, ButtonType.CANCEL);
 
@@ -1063,25 +1089,27 @@ public final class DiskView {
 		if (result.isEmpty() || result.get() != go)
 			return;
 
-		performDelete(new ArrayList<>(stagedItems));
+		performDelete(new ArrayList<>(stagedItems), useTrash);
 	}
 
-	private void performDelete(List<StagedItem> items) {
+	private void performDelete(List<StagedItem> items, boolean useTrash) {
 		deleting = true;
 		cancelStagingButton.setDisable(true);
 		deleteStagedButton.setDisable(true);
-		stagingFooterLabel.setText("Deleting " + items.size() + " items…");
+		String noun = items.size() == 1 ? "item" : "items";
+		stagingFooterLabel.setText(useTrash
+				? "Moving " + items.size() + " " + noun + " to " + trashName() + "…"
+				: "Deleting " + items.size() + " " + noun + "…");
 
 		Thread t = new Thread(() -> {
-			DeleteResult r = doDeleteWork(items);
-			Platform.runLater(() -> onDeleteComplete(r));
+			DeleteResult r = doDeleteWork(items, useTrash);
+			Platform.runLater(() -> onDeleteComplete(r, useTrash));
 		}, "DiskSpace-delete");
 		t.setDaemon(true);
 		t.start();
 	}
 
-	private DeleteResult doDeleteWork(List<StagedItem> items) {
-		boolean trash = canMoveToTrash();
+	private DeleteResult doDeleteWork(List<StagedItem> items, boolean useTrash) {
 		List<StagedItem> deleted = new ArrayList<>();
 		List<String> failures = new ArrayList<>();
 		for (StagedItem si : items) {
@@ -1090,17 +1118,15 @@ public final class DiskView {
 					failures.add(si.displayPath() + ": no longer exists");
 					continue;
 				}
-				if (!org.graalvm.nativeimage.ImageInfo.inImageRuntimeCode() && trash) {
-					// TODO(awt-free): swap Desktop.moveToTrash for a per-platform implementation to avoid AWT init.
-					boolean ok = java.awt.Desktop.getDesktop().moveToTrash(si.path().toFile());
-					if (!ok)
-						throw new java.io.IOException("moveToTrash returned false");
+				if (useTrash) {
+					trash.moveToTrash(si.path());
 				} else {
 					deleteRecursive(si.path());
 				}
 				deleted.add(si);
 			} catch (Throwable ex) {
-				failures.add(si.displayPath() + ": " + ex.getMessage());
+				String msg = ex.getMessage();
+				failures.add(si.displayPath() + ": " + (msg != null && !msg.isBlank() ? msg : ex.getClass().getSimpleName()));
 			}
 		}
 		return new DeleteResult(deleted, failures);
@@ -1129,20 +1155,24 @@ public final class DiskView {
 		}
 	}
 
-	private void onDeleteComplete(DeleteResult result) {
+	private void onDeleteComplete(DeleteResult result, boolean usedTrash) {
 		deleting = false;
 		cancelStagingButton.setDisable(false);
 		deleteStagedButton.setDisable(false);
 
-		// Apply the deltas to the in-memory tree before clearing the staging list, so we
-		// know which items were actually deleted (we only patch the tree for those).
+		// Apply the deltas to the in-memory tree for items that were actually removed, and keep any failed items in
+		// the staging tray so the user can retry or permanently delete them without hunting for them again.
 		updateAfterDelete(result.deleted);
-		stagedItems.clear();
+		stagedItems.removeAll(result.deleted);
+		if (!stagedItems.isEmpty()) {
+			updateStagingFooter();
+		}
 
 		if (!result.failures.isEmpty()) {
 			Alert a = new Alert(Alert.AlertType.WARNING);
-			a.setTitle("Some items could not be deleted");
-			a.setHeaderText(result.succeeded() + " deleted, " + result.failures.size() + " failed");
+			a.setTitle(usedTrash ? "Some items could not be moved to " + trashName() : "Some items could not be deleted");
+			a.setHeaderText(result.succeeded() + (usedTrash ? " moved to " + trashName() : " deleted")
+					+ ", " + result.failures.size() + " failed");
 			int shown = Math.min(result.failures.size(), 10);
 			StringBuilder body = new StringBuilder();
 			for (int i = 0; i < shown; i++)
@@ -1151,7 +1181,18 @@ public final class DiskView {
 				body.append("\n… and ").append(result.failures.size() - shown).append(" more");
 			}
 			a.setContentText(body.toString());
-			a.show();
+			if (usedTrash && !stagedItems.isEmpty()) {
+				ButtonType deletePerm = new ButtonType("Delete Permanently…",
+						javafx.scene.control.ButtonBar.ButtonData.LEFT);
+				a.getButtonTypes().setAll(deletePerm, ButtonType.OK);
+				a.showAndWait().ifPresent(choice -> {
+					if (choice == deletePerm) {
+						confirmAndDelete(true);
+					}
+				});
+			} else {
+				a.show();
+			}
 		}
 	}
 
@@ -1295,7 +1336,21 @@ public final class DiskView {
 			stagedItems.removeAll(new ArrayList<>(stagingSel));
 			return;
 		}
+		stageCurrentSelection();
+	}
 
+	private void handleShiftDeleteKey() {
+		if (deleting)
+			return;
+		if (stagedItems.isEmpty()) {
+			stageCurrentSelection();
+		}
+		if (!stagedItems.isEmpty()) {
+			confirmAndDelete(true);
+		}
+	}
+
+	private void stageCurrentSelection() {
 		ObservableList<Entry> contentsSel = table.getSelectionModel().getSelectedItems();
 		if (!contentsSel.isEmpty()) {
 			for (Entry entry : new ArrayList<>(contentsSel)) {
@@ -1303,7 +1358,6 @@ public final class DiskView {
 			}
 			return;
 		}
-
 		if (viewRoot != null && viewRoot != scanRoot) {
 			stage(dirToStaged(viewRoot));
 		}
@@ -2121,6 +2175,8 @@ public final class DiskView {
 		addHelpRow(grid, row++, "→  ↓", "Go forward (replay an up step)");
 		addHelpRow(grid, row++, "E  F", "Open in system file explorer");
 		addHelpRow(grid, row++, "Del", "Stage / unstage selection for deletion");
+		addHelpRow(grid, row++, isMac() ? "\u21e7 Del" : "Shift+Del",
+				"Delete permanently (bypass " + trashName() + ")");
 		addHelpRow(grid, row++, "Enter", "Open the selected folder (double-click also works)");
 		addHelpRow(grid, row++, isMac() ? "\u21e7 click" : "Shift+click", "Select a range of rows");
 		addHelpRow(grid, row++, isMac() ? "\u2318 click" : "Ctrl+click", "Add / remove a row from the selection");

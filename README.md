@@ -44,6 +44,7 @@ Building from source and contributing: see [docs/DEVGUIDE.md](docs/DEVGUIDE.md).
 | `→` / `↓` | Go forward. Replay a step you went up from. Stops when there's nothing left.                       |
 | `E` / `F` | Open the hovered sector (or the current view) in your system file explorer.                        |
 | `Del`     | Stage selected rows (or the current section) for deletion. Press again on a staged row to unstage. |
+| `Shift`+`Del` | Permanently delete staged items (or stage selection and prompt for permanent delete), bypassing Recycle Bin / Trash. |
 | `Enter`   | Open the selected folder in the file table (double-clicking a folder row does the same).           |
 | `Shift`+click | Select a range of rows in the file table.                                                      |
 | `Ctrl`+click | Add / remove a single row from the selection (`Cmd`+click on macOS).                            |

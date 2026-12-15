@@ -34,6 +34,7 @@ import se.hirt.diskspace.model.StorageProfile;
 import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.scan.ScannerProvider;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
@@ -114,8 +115,32 @@ public final class Capabilities {
 		}
 	}
 
+	/**
+	 * AWT-free OS Trash / Recycle Bin integration. Moves files and directories into the platform's native trash
+	 * container (Recycle Bin on Windows, Finder Trash on macOS, Freedesktop.org Trash on Linux) so deletions can be
+	 * restored from the system file manager.
+	 */
+	public interface Trash {
+		Trash NOOP = new Trash() {
+		};
+
+		default boolean isAvailable() {
+			return false;
+		}
+
+		/** Platform-idiomatic label for UI text ("Recycle Bin" on Windows, "Trash" on macOS/Linux). */
+		default String displayName() {
+			return "Trash";
+		}
+
+		default void moveToTrash(Path path) throws IOException {
+			throw new UnsupportedOperationException("Trash is not available");
+		}
+	}
+
 	public static final Elevation ELEVATION;
 	public static final StorageProbe STORAGE_PROBE;
+	public static final Trash TRASH;
 
 	/**
 	 * Platform-native fast scanner provider, or {@code null} when no native fast path is available on this binary
@@ -138,15 +163,23 @@ public final class Capabilities {
 			ELEVATION = WindowsCapabilities.elevation();
 			STORAGE_PROBE = WindowsCapabilities.storageProbe();
 			NATIVE_SCANNER_PROVIDER = WindowsCapabilities.mftScannerProvider();
+			TRASH = WindowsCapabilities.trash();
 		} else if (ImageInfo.inImageRuntimeCode() && Platform.includedIn(Platform.DARWIN.class)) {
 			// Mac has no UAC-style elevation; the native scanner is getattrlistbulk(2)-based.
 			ELEVATION = Elevation.NOOP;
 			STORAGE_PROBE = MacCapabilities.storageProbe();
 			NATIVE_SCANNER_PROVIDER = MacCapabilities.bulkScannerProvider();
+			TRASH = MacCapabilities.trash();
+		} else if (ImageInfo.inImageRuntimeCode() && Platform.includedIn(Platform.LINUX.class)) {
+			ELEVATION = Elevation.NOOP;
+			STORAGE_PROBE = StorageProbe.NOOP;
+			NATIVE_SCANNER_PROVIDER = null;
+			TRASH = FreedesktopTrash.INSTANCE;
 		} else {
 			ELEVATION = Elevation.NOOP;
 			STORAGE_PROBE = StorageProbe.NOOP;
 			NATIVE_SCANNER_PROVIDER = null;
+			TRASH = JvmTrash.detect();
 		}
 	}
 }

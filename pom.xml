@@ -154,6 +154,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
                     <mainClass>${main.class}</mainClass>
                     <options>
                         <option>--enable-native-access=javafx.graphics</option>
+                        <option>--enable-native-access=ALL-UNNAMED</option>
                     </options>
                 </configuration>
             </plugin>
@@ -184,6 +185,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
                             <mainClass>${main.class}</mainClass>
                             <options>
                                 <option>--enable-native-access=javafx.graphics</option>
+                                <option>--enable-native-access=ALL-UNNAMED</option>
                                 <option>-Ddiskspace.log.level=FINE</option>
                                 <option>-XX:StartFlightRecording=name=diskspace,filename=diskspace.jfr,dumponexit=true,settings=profile</option>
                             </options>
@@ -315,9 +317,12 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
                                 <buildArg>-H:NativeLinkerOption=-framework</buildArg>
                                 <buildArg>-H:NativeLinkerOption=CoreFoundation</buildArg>
                                 <buildArg>-H:NativeLinkerOption=-framework</buildArg>
+                                <buildArg>-H:NativeLinkerOption=Foundation</buildArg>
+                                <buildArg>-H:NativeLinkerOption=-framework</buildArg>
                                 <buildArg>-H:NativeLinkerOption=DiskArbitration</buildArg>
                                 <buildArg>-H:NativeLinkerOption=-framework</buildArg>
                                 <buildArg>-H:NativeLinkerOption=IOKit</buildArg>
+                                <buildArg>-H:NativeLinkerOption=-lobjc</buildArg>
                             </buildArgs>
                         </configuration>
                     </plugin>
@@ -404,6 +409,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
                                 <buildArg>-H:NativeLinkerOption=/SUBSYSTEM:${native.windows.subsystem}</buildArg>
                                 <buildArg>-H:NativeLinkerOption=/ENTRY:mainCRTStartup</buildArg>
                                 <buildArg>-H:NativeLinkerOption=Advapi32.lib</buildArg>
+                                <buildArg>-H:NativeLinkerOption=Ole32.lib</buildArg>
                                 <buildArg>-H:NativeLinkerOption=Shell32.lib</buildArg>
                             </buildArgs>
                         </configuration>

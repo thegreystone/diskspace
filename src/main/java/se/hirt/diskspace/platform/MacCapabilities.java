@@ -70,6 +70,10 @@ public final class MacCapabilities {
 		};
 	}
 
+	static Capabilities.Trash trash() {
+		return MacTrash.INSTANCE;
+	}
+
 	/**
 	 * Bulk-syscall scanner provider — wraps {@link MacBulkScanner} as a {@link ScannerProvider} so cross-platform code
 	 * in {@code Scanner.forVolume} selects it generically. Matches {@link ScanStrategy#AUTO} only; we don't add a
