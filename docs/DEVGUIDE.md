@@ -39,13 +39,26 @@ silently ignored here):
 mvn javafx:run -Djavafx.args="-debug"
 ```
 
+### Running tests
+
+```bash
+mvn test
+```
+
+The UI tests start the JavaFX toolkit headlessly; on a headless Linux box without an X/Wayland display, wrap the run in
+`xvfb-run` with the software Prism pipeline (matching CI in `.github/workflows/build.yml`):
+
+```bash
+xvfb-run --auto-servernum mvn test -Dprism.order=sw
+```
+
 ### Native image
 
 **Prerequisites:** [Oracle GraalVM for JDK 25](https://www.oracle.com/java/technologies/downloads/#graalvmjava25) with
 `native-image`, Maven 3.9+, and the platform toolchain:
 
 - **Windows**: Visual Studio 2022 with the "Desktop development with C++" workload (build from an x64 Native Tools
-  Command Prompt, or run `.\scripts\build-native.ps1`).
+  Command Prompt, or run `.\scripts\build-native.cmd`).
 - **macOS**: Xcode Command Line Tools.
 - **Linux**: `build-essential` and `zlib1g-dev` (no GTK, X11, OpenGL, or FFmpeg `-dev` packages are needed to build —
   standard OpenJFX shared libraries are embedded as resources and extracted at runtime).
@@ -61,12 +74,24 @@ The native executable is written to `target/native/DiskSpace` (`target\native\Di
 - **macOS**: wrap the bare executable in `DiskSpace.app` and a compressed `.dmg` before launching (Glass asks macOS for
   the bundle's application name at startup, and Apple Silicon requires at least an ad-hoc signature):
   ```bash
-  scripts/package-macos.sh --version 0.3.4
+  scripts/package-macos.sh --version 0.3.5
   open target/DiskSpace.app
   ```
-- **Windows**: `scripts/build-native.ps1` loads `vcvars64.bat`, locates GraalVM 25 under `C:\Java\JDKs`, and runs the
-  build. For a console-subsystem debug build with stdout/stderr attached, run
-  `mvn -Pnative,native-console -DskipTests clean package`.
+- **Windows**: [`scripts/build-native.ps1`](../scripts/build-native.ps1) (and its wrapper
+  [`scripts/build-native.cmd`](../scripts/build-native.cmd), which works in both `cmd.exe` and PowerShell even when
+  PowerShell's default execution policy blocks `.ps1` scripts) automates Visual Studio discovery (`vswhere`),
+  GraalVM 25 selection, staging `target\native\DiskSpace.exe` into `installer\diskspace.exe`, and optional Inno Setup
+  compilation:
+  ```bat
+  REM Build GUI-subsystem DiskSpace.exe and stage installer\diskspace.exe (use .\scripts\build-native.cmd in PowerShell)
+  scripts\build-native
+
+  REM Also compile installer\Output\diskspace-<ver>-windows-x86_64-setup.exe
+  scripts\build-native -BuildInstaller
+
+  REM Debug build with /SUBSYSTEM:CONSOLE so stdout/stderr stay attached to the terminal
+  scripts\build-native -Console
+  ```
 - **Linux**: `./target/native/DiskSpace`. Both the ES2 (OpenGL) and SW (software) Prism pipelines are covered by the
   reachability metadata.
 
@@ -166,11 +191,14 @@ events can't:
 Every event from a given scan run carries the same `scanId` correlation id, so filtering on it gives you "everything
 that happened during scan #N" in one slice. `Navigation` adds a second correlation key — `navId` — stamped onto every
 `Render` fired during the navigation's begin → commit window, so you can directly join "click → renders it caused"
-without timestamp overlap. The `Render` event also captures `nodeCount`, `siteCount`, `width`, and `height`, so you can
-plot render-cost-vs-tree-size or render-cost-vs-canvas-size without leaving JMC. **`siteCount` is post-LOD**: for
-Voronoi it's typically 100–400 even on million-node trees (see
-[DOCUMENTATION.md § Level of detail](DOCUMENTATION.md#level-of-detail-lod)); for sunburst and heatmap it's `0`, meaning
-"no LOD in play — use `nodeCount` instead". Compare the two fields to read the LOD ratio directly off any frame.
+without timestamp overlap. The `Render` event also captures `nodeCount`, `siteCount`, `widthPx` (*Width*), and
+`heightPx` (*Height*), so you can plot render-cost-vs-tree-size or render-cost-vs-canvas-size without leaving JMC.
+**`siteCount` records the post-LOD / post-culling primitive count actually painted**: for Voronoi it's the
+LOD-capped polygon count (typically 100–400 even on million-node trees; see
+[DOCUMENTATION.md § Level of detail](DOCUMENTATION.md#level-of-detail-lod)); for sunburst and heatmap it's the
+rendered sector or rectangle count after sub-pixel culling and any `"Smaller files"` leaf aggregate (`0` is only a
+fallback sentinel for a custom visualization that doesn't override `Visualization.lastRenderSiteCount()`). Compare
+`siteCount` to `nodeCount` to read the LOD / culling ratio directly off any frame.
 
 ## Adding a coloring mode
 
@@ -281,8 +309,8 @@ entry is also the default for fresh installs, so don't reorder casually.
 - **Honour the `ColorScheme`** if your mode is theme-aware — `scheme.surface()` is the right background colour for
   the sunburst hub / scan-root sector.
 - **Pick a stable `id`.** It's the key written to `settings.properties`. Changing it later silently resets every user's
-  saved preference to the default. The id also de-duplicates against built-ins — providers with a colliding id are
-  logged and skipped at startup.
+  saved preference to the default. Keep each mode's `id` unique in `ColoringModes.MODES` (`byId` returns the first
+  matching entry).
 
 ## Releasing
 
@@ -299,8 +327,14 @@ Inno wrapped an unsigned exe (as it did in CI before this split), the user would
 unsigned binary in `Program Files` that AV/SmartScreen rescans could still flag, defeating most
 of the point of signing.
 
-[`scripts/sign-release.ps1`](../scripts/sign-release.ps1) does the whole post-release flow in
-one shot:
+[`installer/diskspace.iss`](../installer/diskspace.iss) packages `diskspace.exe` into a single-file LZMA2 installer
+with a borderless fade-in/fade-out splash screen ([`splash.png`](../installer/splash.png), click/key-skippable and
+bypassed in `/SILENT` mode), a dark modern wizard (`WizardStyle=modern dark`,
+[`wizard-sidebar.png`](../installer/wizard-sidebar.png), and [`wizard-small.png`](../installer/wizard-small.png)),
+and both administrative (`Program Files`) and per-user (`%LOCALAPPDATA%\Programs`) install support.
+
+[`scripts/sign-release.ps1`](../scripts/sign-release.ps1) (`scripts\sign-release.cmd`) does the whole post-release
+flow in one shot:
 
 1. Downloads the unsigned bare exe from the GitHub release.
 2. Signs it with the Certum cert (SimplySign Desktop must be logged in).
@@ -316,20 +350,24 @@ GUI session to drive SimplySign).
 
 1. Install **SimplySign Desktop** and the **SimplySign mobile app**, paired against your Certum
    account.
-2. Install **Inno Setup 6** ([https://jrsoftware.org/isdl.php](https://jrsoftware.org/isdl.php)).
-   The script defaults to `C:\Program Files (x86)\Inno Setup 6\ISCC.exe`; pass `-Iscc` if yours
-   is elsewhere.
+2. Install **Inno Setup 6.7+** ([https://jrsoftware.org/isdl.php](https://jrsoftware.org/isdl.php) or
+   `winget install JRSoftware.InnoSetup`). The script checks both `C:\Program Files (x86)\Inno Setup 6\ISCC.exe` and
+   `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`; pass `-Iscc` if yours is elsewhere.
 3. Install the **Windows SDK** (gets you `signtool.exe`; the script auto-finds it under
    `C:\Program Files (x86)\Windows Kits\10\bin\…\x64`).
 4. Install the **GitHub CLI** (`gh`) and authenticate against the repo.
-5. Add to your PowerShell `$PROFILE`:
+5. Set a persistent **User environment variable** for your certificate thumbprint (`CERTUM_SIGN_THUMBPRINT` is also
+   accepted as a fallback; storing it in the user environment rather than only in `$PROFILE` ensures
+   `scripts\sign-release.cmd` — which runs `powershell.exe -NoProfile` — and locked-down execution-policy shells still
+   see it):
 
    ```powershell
-   $env:DISKSPACE_SIGN_THUMBPRINT = '<SHA1 thumbprint of your Certum cert>'
+   [Environment]::SetEnvironmentVariable('DISKSPACE_SIGN_THUMBPRINT', '<SHA1 thumbprint of your Certum cert>', 'User')
+   $env:DISKSPACE_SIGN_THUMBPRINT = '<SHA1 thumbprint of your Certum cert>'   # also set for the current shell
    ```
 
-   The thumbprint isn't sensitive (it's readable from any signed binary). It lives in your
-   profile rather than the repo so cert renewal is a one-line edit on your machine, not a commit.
+   The thumbprint isn't sensitive (it's readable from any signed binary). It lives in your user
+   environment rather than the repo so cert renewal is a one-line update on your machine, not a commit.
    Always pin by thumbprint — never use `signtool /a`, which can silently pick the wrong cert
    if your store has more than one (e.g. a stray self-signed dev cert).
 
@@ -338,14 +376,15 @@ GUI session to drive SimplySign).
 1. Push the `v*` tag and wait for the release workflow to publish (~15 min for the full matrix).
    The release will show only the bare Windows `.exe` at this point; no installer yet.
 2. Open SimplySign Desktop, log in (OTP from the mobile app).
-3. Run:
+3. Run (using `.cmd` so default PowerShell execution policy never gets in the way):
 
    ```powershell
-   .\scripts\sign-release.ps1 -Tag v0.2.8
+   .\scripts\sign-release.cmd -Tag v0.3.5
    ```
 
    ~30 seconds. The script signs the bare exe, builds and signs the installer, and uploads both
-   to the release.
+   to the release. To sign a local build and produce a signed local installer without touching
+   GitHub Releases, run `.\scripts\sign-release.cmd -Local`.
 
 SmartScreen reputation for the cert builds over downloads + time — fresh Certum OSS certs ship
 without instant SmartScreen trust, so early-release users may still see "Windows protected your
@@ -357,7 +396,7 @@ the same curve.
 - **`mvn javafx:run` complains about missing JavaFX modules**: ensure `JAVA_HOME` points to JDK 25 and that Maven
   is using it (`mvn -v`). The plugin downloads JavaFX automatically.
 - **Native build fails on Windows**: open an "x64 Native Tools Command Prompt for VS 2022" and run
-  `mvn -Pnative -DskipTests clean package` from there (or use `.\scripts\build-native.ps1`) — the C++ toolchain and
+  `mvn -Pnative -DskipTests clean package` from there (or use `.\scripts\build-native.cmd`) — the C++ toolchain and
   `rc.exe` must be on `PATH`.
 - **JavaFX native libraries fail to load in a native build**: delete `~/.openjfx/cache` so OpenJFX re-extracts its
   bundled libraries on the next launch.
