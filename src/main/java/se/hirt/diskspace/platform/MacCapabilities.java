@@ -74,6 +74,10 @@ public final class MacCapabilities {
 		return MacTrash.INSTANCE;
 	}
 
+	static Capabilities.FileInspector fileInspector() {
+		return DefaultFileInspector.INSTANCE;
+	}
+
 	/**
 	 * Bulk-syscall scanner provider — wraps {@link MacBulkScanner} as a {@link ScannerProvider} so cross-platform code
 	 * in {@code Scanner.forVolume} selects it generically. Matches {@link ScanStrategy#AUTO} only; we don't add a

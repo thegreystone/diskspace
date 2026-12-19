@@ -30,6 +30,8 @@ package se.hirt.diskspace.ui;
 
 import javafx.scene.control.TablePosition;
 import javafx.scene.control.TableView;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyEvent;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -43,10 +45,16 @@ import se.hirt.diskspace.ui.theme.ColorScheme;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static se.hirt.diskspace.ui.FxTestSupport.onFxThread;
 
@@ -59,6 +67,7 @@ class DiskViewTableTest {
 	@BeforeAll
 	static void startToolkit() throws InterruptedException {
 		FxTestSupport.startToolkit();
+		DiskView.setSkipFdaPromptForTests(true);
 	}
 
 	@Test
@@ -171,6 +180,232 @@ class DiskViewTableTest {
 			}
 			return null;
 		});
+	}
+
+	@Test
+	void rescanCreatesFreshScannerAndRejectsLateCallbacksFromSupersededScan() throws Exception {
+		Volume volume = new Volume("Test", "test", tempDir, 1000, 900, 100, "test", StorageProfile.UNKNOWN);
+		List<ScriptedScanner> created = new ArrayList<>();
+
+		DiskView view = onFxThread(() -> {
+			DiskView v = new DiskView(volume, ColorScheme.DARK, () -> {
+				ScriptedScanner s = new ScriptedScanner();
+				created.add(s);
+				return s;
+			});
+			v.startScan();
+			return v;
+		});
+		try {
+			// Flush the Platform.runLater queued by scanner #1's onStart.
+			onFxThread(() -> null);
+			assertEquals(1, created.size());
+			ScriptedScanner first = created.get(0);
+			first.listener.onProgress(10, 1_000L, "first-path");
+			first.listener.onPermissionsDenied(3);
+
+			// Trigger rescan: must cancel scanner #1, create fresh scanner #2, and advance generation.
+			onFxThread(() -> {
+				view.rescan();
+				return null;
+			});
+			onFxThread(() -> null);
+
+			assertEquals(2, created.size(), "rescan() must obtain a fresh single-use Scanner from scannerFactory");
+			assertTrue(first.cancelled.get(), "rescan() must cancel the superseded scanner");
+			ScriptedScanner second = created.get(1);
+			assertFalse(second.cancelled.get());
+			assertSame(second.liveRoot, onFxThread(view::scanRoot));
+			assertTrue(onFxThread(view::isScanning));
+
+			// Fire late/draining callbacks from superseded scanner #1 across every ScanListener entry point.
+			DirectoryNode staleRoot = new DirectoryNode(null, "Stale", tempDir);
+			staleRoot.addFile(999_999L);
+			first.listener.onProgress(999, 999_999L, "stale-progress");
+			first.listener.onPermissionsDenied(77);
+			first.listener.onComplete(staleRoot);
+			first.listener.onStopped(staleRoot);
+			first.listener.onError(new RuntimeException("stale failure"));
+			onFxThread(() -> null);
+
+			// None of scanner #1's late callbacks may mutate live view state.
+			assertTrue(onFxThread(view::isScanning), "Stale terminal callbacks must not mark active scan finished");
+			assertSame(second.liveRoot, onFxThread(view::scanRoot));
+			assertEquals(0L, onFxThread(view::progressFiles));
+			assertEquals(0L, onFxThread(view::progressBytes));
+			assertNull(onFxThread(view::progressPath));
+			assertEquals(0L, onFxThread(view::lastPermDeniedCount));
+
+			// Now complete scanner #2 normally and verify its callbacks take effect.
+			second.liveRoot.addChild("freshChild", tempDir.resolve("freshChild")).addFile(420L);
+			second.listener.onProgress(1, 420L, "freshChild");
+			second.listener.onPermissionsDenied(2);
+			second.listener.onComplete(second.liveRoot);
+			onFxThread(() -> null);
+
+			assertFalse(onFxThread(view::isScanning));
+			assertEquals(420L, onFxThread(() -> view.scanRoot().totalBytes()));
+			assertEquals(2L, onFxThread(view::lastPermDeniedCount));
+		} finally {
+			onFxThread(() -> {
+				view.shutdown();
+				return null;
+			});
+		}
+	}
+
+	@Test
+	void nonStartingFactoryFixtureHandlesNullActiveScannerSafely() throws Exception {
+		Volume volume = new Volume("Test", "test", tempDir, 1000, 900, 100, "test", StorageProfile.UNKNOWN);
+		onFxThread(() -> {
+			DiskView view = new DiskView(volume, ColorScheme.DARK, () -> {
+				throw new AssertionError("Non-starting fixture must not invoke scannerFactory");
+			});
+			try {
+				DirectoryNode root = new DirectoryNode(null, "Test", tempDir);
+				DirectoryNode sub = root.addChild("sub", tempDir.resolve("sub"));
+				view.setTestTree(root);
+				view.navigateTo(sub);
+			} finally {
+				view.shutdown();
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void realProductionConstructorScansAndRescansViaRKeyWithSingleUseScanners() throws Exception {
+		Path scanDir = Files.createDirectory(tempDir.resolve("live-rescan"));
+		Files.write(scanDir.resolve("first.bin"), new byte[150]);
+		Volume volume = new Volume("LiveTest", "test", scanDir, 10_000, 9_000, 1_000, "test", StorageProfile.SSD);
+
+		DiskView view = onFxThread(() -> new DiskView(volume, ColorScheme.DARK));
+		try {
+			awaitScanComplete(view);
+			assertEquals(150L, onFxThread(() -> view.scanRoot().totalBytes()));
+
+			// Add another file on disk and trigger R-key rescan through dispatchTopLevelKey:
+			Files.write(scanDir.resolve("second.bin"), new byte[275]);
+			onFxThread(() -> {
+				view.dispatchTopLevelKey(new KeyEvent(
+						KeyEvent.KEY_PRESSED, "r", "R", KeyCode.R, false, false, false, false));
+				return null;
+			});
+
+			awaitScanComplete(view);
+			assertEquals(425L, onFxThread(() -> view.scanRoot().totalBytes()),
+					"Pressing R must allocate a fresh single-use scanner and observe newly written files");
+		} finally {
+			onFxThread(() -> {
+				view.shutdown();
+				return null;
+			});
+		}
+	}
+
+	@Test
+	void queuedFxTerminalCallbackAndConcurrentProgressFromOldScanNeverClobberRescan() throws Exception {
+		Volume volume = new Volume("Test", "test", tempDir, 1000, 900, 100, "test", StorageProfile.UNKNOWN);
+		List<ScriptedScanner> created = new ArrayList<>();
+
+		DiskView view = onFxThread(() -> {
+			DiskView v = new DiskView(volume, ColorScheme.DARK, () -> {
+				ScriptedScanner s = new ScriptedScanner();
+				created.add(s);
+				return s;
+			});
+			v.startScan();
+			return v;
+		});
+		try {
+			onFxThread(() -> null);
+			ScriptedScanner first = created.get(0);
+
+			CountDownLatch fxPinned = new CountDownLatch(1);
+			CountDownLatch oldCallbacksQueued = new CountDownLatch(1);
+			AtomicBoolean hammerProgress = new AtomicBoolean(true);
+
+			// Background worker delivers onComplete WHILE scan #1 is still active (passing the outer background check
+			// and queueing its Platform.runLater onto the FX queue before rescan() runs), while a second background
+			// thread continuously writes old progress & denied counts across the rescan boundary.
+			Thread completer = new Thread(() -> {
+				try {
+					fxPinned.await(10, TimeUnit.SECONDS);
+					DirectoryNode stale = new DirectoryNode(null, "Stale", tempDir);
+					stale.addFile(888_888L);
+					first.listener.onComplete(stale);
+				} catch (InterruptedException ignored) {
+				} finally {
+					oldCallbacksQueued.countDown();
+				}
+			}, "test-stale-completer");
+			Thread progressHammer = new Thread(() -> {
+				while (hammerProgress.get()) {
+					first.listener.onProgress(999, 99_999L, "old");
+					first.listener.onPermissionsDenied(77);
+				}
+			}, "test-stale-progress");
+			completer.setDaemon(true);
+			progressHammer.setDaemon(true);
+			completer.start();
+			progressHammer.start();
+
+			onFxThread(() -> {
+				fxPinned.countDown();
+				assertTrue(oldCallbacksQueued.await(10, TimeUnit.SECONDS));
+				// Now replace scan #1 on the FX thread AFTER scan #1's onComplete already queued its FX runnable.
+				view.rescan();
+				ScriptedScanner second = created.get(1);
+				second.listener.onProgress(1, 5L, "new");
+				return null;
+			});
+
+			hammerProgress.set(false);
+			progressHammer.join(5_000);
+			// Drain all queued Platform.runLater callbacks (including scan #1's pre-queued onComplete runnable).
+			onFxThread(() -> null);
+
+			ScriptedScanner second = created.get(1);
+			assertTrue(onFxThread(view::isScanning), "Pre-queued FX completion from scan #1 must be rejected");
+			assertSame(second.liveRoot, onFxThread(view::scanRoot));
+			assertEquals(1L, onFxThread(view::progressFiles));
+			assertEquals(5L, onFxThread(view::progressBytes));
+			assertEquals("new", onFxThread(view::progressPath));
+			assertEquals(0L, onFxThread(view::lastPermDeniedCount));
+		} finally {
+			onFxThread(() -> {
+				view.shutdown();
+				return null;
+			});
+		}
+	}
+
+	private static void awaitScanComplete(DiskView view) throws Exception {
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+		while (onFxThread(() -> view.isScanning() || view.scanRoot() == null)) {
+			assertTrue(System.nanoTime() < deadline, "Timed out waiting for DiskView scan to complete");
+			Thread.sleep(20);
+		}
+	}
+
+	private static final class ScriptedScanner implements Scanner {
+		final AtomicBoolean started = new AtomicBoolean();
+		final AtomicBoolean cancelled = new AtomicBoolean();
+		DirectoryNode liveRoot;
+		ScanListener listener;
+
+		@Override
+		public void scan(Path root, ScanListener listener) {
+			assertTrue(started.compareAndSet(false, true), "ScriptedScanner must not be reused");
+			this.listener = listener;
+			this.liveRoot = new DirectoryNode(null, "Test", root);
+			listener.onStart(liveRoot);
+		}
+
+		@Override
+		public void cancel() {
+			cancelled.set(true);
+		}
 	}
 
 	private static final class Fixture implements AutoCloseable {

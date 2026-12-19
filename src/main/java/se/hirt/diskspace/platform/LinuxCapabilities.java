@@ -36,6 +36,8 @@ import org.graalvm.nativeimage.c.function.CFunction.Transition;
 import org.graalvm.nativeimage.c.type.CCharPointer;
 import org.graalvm.nativeimage.c.type.CIntPointer;
 
+import se.hirt.diskspace.scan.ScannerProvider;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
@@ -74,6 +76,18 @@ public final class LinuxCapabilities {
 		return FreedesktopTrash.createNativeLinux(
 				() -> Integer.toUnsignedLong(geteuid()),
 				LinuxCapabilities::tryRenameNoReplace);
+	}
+
+	static Capabilities.StorageProbe storageProbe() {
+		return Capabilities.StorageProbe.NOOP;
+	}
+
+	public static ScannerProvider bulkScannerProvider() {
+		return null;
+	}
+
+	static Capabilities.FileInspector fileInspector() {
+		return DefaultFileInspector.INSTANCE;
 	}
 
 	private static boolean tryRenameNoReplace(Path src, Path dst) throws IOException {

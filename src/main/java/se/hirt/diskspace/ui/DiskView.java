@@ -94,6 +94,9 @@ import java.util.Deque;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -182,6 +185,7 @@ public final class DiskView {
 	 * labels for space. Hidden when no scan is in flight; pulsed via {@link #strategyPulse} while scanning.
 	 */
 	private final Label strategyBadge;
+	private final Tooltip strategyBadgeTooltip;
 	/**
 	 * Opacity pulse on {@link #strategyBadge} while scanning — ramps 1.0 → 0.5 → 1.0 every ~1.2 s, autoreverse,
 	 * indefinite. Played on scan start, stopped on completion / error / cancel; opacity is reset to 1.0 before hiding
@@ -220,16 +224,30 @@ public final class DiskView {
 	private boolean hideFreeSpace;
 	private volatile boolean scanning = true;
 
-	private long progressFiles;
-	private long progressBytes;
-	private String progressPath;
-	private long lastPermDeniedCount;
-	private volatile MacHiddenSpace.HiddenSpace cachedHidden;
+	private record ProgressSnapshot(long files, long bytes, String path) {
+		static final ProgressSnapshot EMPTY = new ProgressSnapshot(0L, 0L, null);
+	}
+
 	/**
-	 * The synthetic "Hidden" node attached as a child of scanRoot. Held so layout and table sorters can pin it to the
-	 * end regardless of size. Null until injected.
+	 * Per-scan mutable state isolated to one {@link Scanner} run. Each {@link Scanner.ScanListener} closes over its own
+	 * {@code ScanRunState} and writes exclusively to that instance — never to shared fields on {@link DiskView}.
+	 * Replacing {@link #activeScanState} on {@link #rescan()} or {@link #shutdown()} atomically detaches any
+	 * still-draining old scan, so even an in-flight callback that had already passed its entry check cannot overwrite a
+	 * newer scan's progress, permission-denied count, or synthetic Hidden node.
 	 */
-	private volatile DirectoryNode hiddenNode;
+	private static final class ScanRunState {
+		final long generation;
+		final Scanner scanner;
+		volatile ProgressSnapshot progress = ProgressSnapshot.EMPTY;
+		volatile long permDeniedCount;
+		volatile MacHiddenSpace.HiddenSpace cachedHidden;
+		volatile DirectoryNode hiddenNode;
+
+		ScanRunState(long generation, Scanner scanner) {
+			this.generation = generation;
+			this.scanner = scanner;
+		}
+	}
 
 	/**
 	 * Per-render cache of {@code parent → (child → rank)}. {@link #sortedRank(DirectoryNode)} fills the inner map by
@@ -270,14 +288,21 @@ public final class DiskView {
 	/** Current coloring mode — tracked separately so {@link #cycleColoringMode()} can walk the registry. */
 	private ColoringMode currentColoringMode;
 
-	private final Scanner scanner;
+	private final Supplier<Scanner> scannerFactory;
+	/**
+	 * Monotonic scan-epoch counter and active per-scan state holder. {@link #activeScanState} is replaced with a fresh
+	 * {@link ScanRunState} before cancelling an in-flight scanner (in {@link #rescan()} and {@link #shutdown()}) and
+	 * again when launching a new scan in {@link #doStartScan()}.
+	 */
+	private final AtomicLong scanGeneration = new AtomicLong();
+	private volatile ScanRunState activeScanState = new ScanRunState(0L, null);
 	private final AnimationTimer liveTicker;
 	private long lastTickNanos;
 
 	private final Deque<DirectoryNode> forwardStack = new ArrayDeque<>();
 
 	public DiskView(Volume target, ColorScheme initialScheme) {
-		this(target, initialScheme, Scanner.forVolume(target));
+		this(target, initialScheme, () -> Scanner.forVolume(target), Capabilities.TRASH);
 		startScan();
 	}
 
@@ -288,13 +313,24 @@ public final class DiskView {
 
 	/** Initializes the view with a supplied scanner and trash provider without starting a scan. */
 	DiskView(Volume target, ColorScheme initialScheme, Scanner scanner, Capabilities.Trash trash) {
+		this(target, initialScheme, () -> scanner, trash);
+		this.activeScanState = new ScanRunState(0L, scanner);
+	}
+
+	/** Initializes the view with a single-use scanner factory without starting a scan. */
+	DiskView(Volume target, ColorScheme initialScheme, Supplier<Scanner> scannerFactory) {
+		this(target, initialScheme, scannerFactory, Capabilities.TRASH);
+	}
+
+	/** Initializes the view with a single-use scanner factory and trash provider without starting a scan. */
+	DiskView(Volume target, ColorScheme initialScheme, Supplier<Scanner> scannerFactory, Capabilities.Trash trash) {
 		this.target = target;
 		this.scheme = initialScheme;
 		// Build the resolver from the persisted coloring mode. New tabs honour the saved choice;
 		// the C keybinding can swap it later in this tab — see cycleColoringMode().
 		this.currentColoringMode = Settings.get().defaultColoringMode();
 		this.nodeColors = currentColoringMode.createResolver(initialScheme, this::sortedRank);
-		this.scanner = scanner;
+		this.scannerFactory = Objects.requireNonNull(scannerFactory, "scannerFactory");
 		// Honour the persisted "default visualization" preference for newly opened tabs.
 		// Existing tabs retain whatever mode they were in — only new constructions consult Settings.
 		this.currentMode = Settings.get().defaultVisualization();
@@ -424,9 +460,9 @@ public final class DiskView {
 		strategyBadge.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
 		// Hidden by default — onStart turns it on for the duration of the scan.
 		strategyBadge.setVisible(false);
-		Tooltip badgeTip = new Tooltip("Scanner used for this view: " + Scanner.strategyLabelFor(target));
-		badgeTip.setShowDelay(Duration.millis(300));
-		Tooltip.install(strategyBadge, badgeTip);
+		strategyBadgeTooltip = new Tooltip("Scanner used for this view: " + Scanner.strategyLabelFor(target));
+		strategyBadgeTooltip.setShowDelay(Duration.millis(300));
+		Tooltip.install(strategyBadge, strategyBadgeTooltip);
 
 		// Pulse: opacity drifts 1.0 → 0.5 → 1.0 over ~1.2 s. autoReverse with one
 		// 600 ms keyframe gives the round trip; INDEFINITE keeps it running until stopped.
@@ -606,14 +642,55 @@ public final class DiskView {
 		contentsPane.invalidateListedFiles();
 	}
 
+	static void setSkipFdaPromptForTests(boolean skip) {
+		fdaPromptSkippedThisSession = skip;
+	}
+
+	DirectoryNode scanRoot() {
+		return scanRoot;
+	}
+
+	boolean isScanning() {
+		return scanning;
+	}
+
+	long progressFiles() {
+		return activeScanState.progress.files();
+	}
+
+	long progressBytes() {
+		return activeScanState.progress.bytes();
+	}
+
+	String progressPath() {
+		return activeScanState.progress.path();
+	}
+
+	long lastPermDeniedCount() {
+		return activeScanState.permDeniedCount;
+	}
+
+	private RenderContext buildRenderContext(ScanRunState state) {
+		ProgressSnapshot p = state.progress;
+		Scanner s = state.scanner;
+		Scanner.HubState hub = s != null ? s.hubState() : Scanner.HubState.DEFAULT;
+		return new RenderContext(scanRoot, viewRoot, state.hiddenNode, hoverNode, hoveringHub,
+				hoveringFreeSpace, hoveringUnaccounted, hideFreeSpace, target, scanning,
+				p.files(), p.bytes(), p.path(), hub);
+	}
+
 	/**
 	 * Cancel the running scan and stop animation timers. Called during app quit so the scanner's
 	 * {@link Platform#runLater} callbacks don't fire into a half-torn-down toolkit.
 	 */
 	public void shutdown() {
-		try {
-			scanner.cancel();
-		} catch (RuntimeException ignored) {
+		ScanRunState previous = activeScanState;
+		activeScanState = new ScanRunState(scanGeneration.incrementAndGet(), null);
+		if (previous.scanner != null) {
+			try {
+				previous.scanner.cancel();
+			} catch (RuntimeException ignored) {
+			}
 		}
 		try {
 			liveTicker.stop();
@@ -636,7 +713,8 @@ public final class DiskView {
 		try {
 			// If a scan was in flight when the user closed the tab / quit, mark it cancelled
 			// rather than leaving a dangling in-flight Scan event.
-			telemetry.commitScan(scanRoot, progressFiles, progressBytes, lastPermDeniedCount, "cancelled");
+			ProgressSnapshot p = previous.progress;
+			telemetry.commitScan(scanRoot, p.files(), p.bytes(), previous.permDeniedCount, "cancelled");
 		} catch (RuntimeException ignored) {
 		}
 	}
@@ -881,9 +959,7 @@ public final class DiskView {
 		boolean animateRemoval = currentVisualization == sunburst;
 		double canvasW = canvas.getWidth();
 		double canvasH = canvas.getHeight();
-		RenderContext beforeCtx = new RenderContext(scanRoot, viewRoot, hiddenNode, hoverNode, hoveringHub,
-				hoveringFreeSpace, hoveringUnaccounted, hideFreeSpace, target, scanning, progressFiles, progressBytes,
-				progressPath, scanner.hubState());
+		RenderContext beforeCtx = buildRenderContext(activeScanState);
 		Map<DirectoryNode, SunburstVisualization.Layout> beforeLayout =
 				animateRemoval ? sunburst.computeLayout(viewRoot, canvasW, canvasH, beforeCtx) : null;
 		DirectoryNode previousViewRoot = viewRoot;
@@ -940,9 +1016,7 @@ public final class DiskView {
 		// Snapshot the post-delete layout and run the standard old→new tween. Deleted sectors are "in old only"
 		// (shrink in place); surviving siblings whose sweeps grew (less weight in the parent) tween into their
 		// new wider positions.
-		RenderContext afterCtx = new RenderContext(scanRoot, viewRoot, hiddenNode, hoverNode, hoveringHub,
-				hoveringFreeSpace, hoveringUnaccounted, hideFreeSpace, target, scanning, progressFiles, progressBytes,
-				progressPath, scanner.hubState());
+		RenderContext afterCtx = buildRenderContext(activeScanState);
 		Map<DirectoryNode, SunburstVisualization.Layout> afterLayout = sunburst.computeLayout(viewRoot, canvasW,
 				canvasH, afterCtx);
 		sunburst.beginAnimation(previousViewRoot, viewRoot, beforeLayout, afterLayout);
@@ -963,10 +1037,19 @@ public final class DiskView {
 
 	// ---- scanning --------------------------------------------------------
 
-	private void rescan() {
-		scanner.cancel();
+	void rescan() {
+		// Replace activeScanState BEFORE cancelling so any callback already in flight or queued on the FX thread
+		// from the superseded scanner writes only to its detached ScanRunState and is dropped.
+		ScanRunState previous = activeScanState;
+		activeScanState = new ScanRunState(scanGeneration.incrementAndGet(), null);
+		if (previous.scanner != null) {
+			previous.scanner.cancel();
+		}
 		liveTicker.stop();
 		stopStrategyPulse();
+		ProgressSnapshot prevProgress = previous.progress;
+		telemetry.commitScan(scanRoot, prevProgress.files(), prevProgress.bytes(), previous.permDeniedCount,
+				"cancelled");
 		scanRoot = null;
 		viewRoot = null;
 		hoverNode = null;
@@ -974,13 +1057,7 @@ public final class DiskView {
 		hoveringFreeSpace = false;
 		hoveringUnaccounted = false;
 		forwardStack.clear();
-		progressFiles = 0;
-		progressBytes = 0;
-		progressPath = null;
 		scanning = true;
-		lastPermDeniedCount = 0;
-		cachedHidden = null;
-		hiddenNode = null;
 		// Resets both caches on the resolver — old colours and palette allocations would otherwise carry over
 		// into the next scan tree.
 		nodeColors.setScanRoot(null);
@@ -993,7 +1070,7 @@ public final class DiskView {
 		startScan();
 	}
 
-	private void logScanSummary(DirectoryNode root) {
+	private void logScanSummary(DirectoryNode root, ScanRunState runState) {
 		List<DirectoryNode> children = new ArrayList<>(root.children());
 		children.sort(Comparator.comparingLong(DirectoryNode::totalBytes).reversed());
 
@@ -1012,17 +1089,18 @@ public final class DiskView {
 			sb.append(String.format("  Unaccounted  : %s%n", humanSize(-delta)));
 		}
 
-		MacHiddenSpace.HiddenSpace hidden = cachedHidden;
+		MacHiddenSpace.HiddenSpace hidden = runState.cachedHidden;
+		long permDenied = runState.permDeniedCount;
 		long hiddenTotal = hidden == null ? 0L : hidden.totalBytes();
-		if (hidden != null && (hiddenTotal > 0 || hidden.localSnapshotCount() > 0 || lastPermDeniedCount > 0)) {
+		if (hidden != null && (hiddenTotal > 0 || hidden.localSnapshotCount() > 0 || permDenied > 0)) {
 			sb.append(String.format("  Hidden       : %s%n", humanSize(hiddenTotal)));
 			sb.append(String.format("    Other volumes  : %s  (%d volume%s)%n", humanSize(hidden.otherVolumesBytes()),
 					hidden.otherVolumesCount(), hidden.otherVolumesCount() == 1 ? "" : "s"));
 			sb.append(String.format("    Snapshots      : %s%n", hidden.localSnapshotCount() == 0 ? "no local snapshots"
 					: hidden.localSnapshotCount() + " local snapshot" + (hidden.localSnapshotCount() == 1 ? "" : "s")));
 			sb.append(String.format("    Other          : %s%n", humanSize(hidden.residualBytes())));
-			sb.append(String.format("    Not accessible : %d path%s%n", lastPermDeniedCount,
-					lastPermDeniedCount == 1 ? "" : "s"));
+			sb.append(String.format("    Not accessible : %d path%s%n", permDenied,
+					permDenied == 1 ? "" : "s"));
 		}
 		sb.append("  Root breakdown (by size):\n");
 		for (DirectoryNode child : children) {
@@ -1032,10 +1110,10 @@ public final class DiskView {
 		LOG.info(sb.toString());
 	}
 
-	private void startScan() {
+	void startScan() {
 		if (isMac()) {
 			boolean granted = isFdaGranted();
-			boolean skip = fdaPromptSkippedThisSession;
+			boolean skip = fdaPromptSkippedThisSession || Boolean.getBoolean("diskspace.skipFdaPrompt");
 			LOG.fine(() -> "FDA gate: granted=" + granted + " sessionSkip=" + skip + " → "
 					+ (!granted && !skip ? "show prompt" : "no prompt"));
 			if (!granted && !skip) {
@@ -1090,27 +1168,41 @@ public final class DiskView {
 	}
 
 	private void doStartScan() {
-		telemetry.beginScan(target.root(), Scanner.strategyLabelFor(target));
+		final long gen = scanGeneration.incrementAndGet();
+		final Scanner currentScanner = Objects.requireNonNull(scannerFactory.get(), "scannerFactory returned null");
+		final ScanRunState runState = new ScanRunState(gen, currentScanner);
+		this.activeScanState = runState;
+		final String strategyLabel = Scanner.strategyLabelFor(target);
+		telemetry.beginScan(target.root(), strategyLabel);
 
-		scanner.scan(target.root(), new Scanner.ScanListener() {
+		currentScanner.scan(target.root(), new Scanner.ScanListener() {
 			@Override
 			public void onStart(DirectoryNode liveRoot) {
+				if (runState != activeScanState)
+					return;
 				// Compute Hidden up front and inject it now — its bytes (df / diskutil)
 				// don't depend on the scan walk, and pre-injecting avoids the visual jump
 				// where the rest of the chart would shrink at scan completion to make
 				// room for a sector that was always going to be there.
 				long containerUsed = Math.max(0L, target.totalBytes() - target.usableBytes());
-				cachedHidden = MacHiddenSpace.gather(target.root(), containerUsed, target.usedBytes());
-				injectHiddenInto(liveRoot);
+				runState.cachedHidden = MacHiddenSpace.gather(target.root(), containerUsed, target.usedBytes());
+				if (runState != activeScanState)
+					return;
+				injectHiddenInto(liveRoot, runState);
 				Platform.runLater(() -> {
+					if (runState != activeScanState)
+						return;
 					scanRoot = liveRoot;
 					nodeColors.setScanRoot(liveRoot);
+					nodeColors.setHiddenNode(runState.hiddenNode);
 					viewRoot = liveRoot;
 					scanning = true;
 					refreshTable();
 					rebuildBreadcrumb();
 					redrawWith("scan-start");
 					liveTicker.start();
+					strategyBadge.setText(strategyLabel);
+					strategyBadgeTooltip.setText("Scanner used for this view: " + strategyLabel);
 					strategyBadge.setVisible(true);
 					strategyPulse.playFromStart();
 				});
@@ -1118,19 +1210,23 @@ public final class DiskView {
 
 			@Override
 			public void onProgress(long files, long bytes, String currentPath) {
-				progressFiles = files;
-				progressBytes = bytes;
-				progressPath = currentPath;
+				if (runState != activeScanState)
+					return;
+				runState.progress = new ProgressSnapshot(files, bytes, currentPath);
 			}
 
 			@Override
 			public void onPermissionsDenied(long count) {
-				lastPermDeniedCount = count;
+				if (runState != activeScanState)
+					return;
+				runState.permDeniedCount = count;
 			}
 
 			@Override
 			public void onComplete(DirectoryNode result) {
-				logScanSummary(result);
+				if (runState != activeScanState)
+					return;
+				logScanSummary(result, runState);
 				injectFileChildrenInto(result);
 				// addChild() flips sortStableByTotalBytes back to false on every parent we injected
 				// into. Re-sort once so the synthetic sectors land in size-order alongside real
@@ -1138,10 +1234,13 @@ public final class DiskView {
 				result.sortBySizeRecursive();
 				// Hidden was injected at scan start; nothing more to do for it here.
 				Platform.runLater(() -> {
+					if (runState != activeScanState)
+						return;
 					scanning = false;
 					liveTicker.stop();
 					stopStrategyPulse();
-					telemetry.commitScan(result, progressFiles, progressBytes, lastPermDeniedCount, "complete");
+					ProgressSnapshot p = runState.progress;
+					telemetry.commitScan(result, p.files(), p.bytes(), runState.permDeniedCount, "complete");
 					// Drop colors that were memoized during the scan against stale child sort orders — a node
 					// briefly cached as rank-0 stays cached as rank-0 until invalidated, even if siblings
 					// overtook it. Same for the top-level palette allocation: redo it in final-size order so the
@@ -1153,13 +1252,40 @@ public final class DiskView {
 			}
 
 			@Override
-			public void onError(Throwable t) {
+			public void onStopped(DirectoryNode partialRoot) {
+				if (runState != activeScanState)
+					return;
+				if (partialRoot != null) {
+					injectFileChildrenInto(partialRoot);
+					partialRoot.sortBySizeRecursive();
+				}
 				Platform.runLater(() -> {
+					if (runState != activeScanState)
+						return;
 					scanning = false;
 					liveTicker.stop();
 					stopStrategyPulse();
-					telemetry.commitScan(null, progressFiles, progressBytes, lastPermDeniedCount, "error");
-					progressPath = "Scan failed: " + t.getMessage();
+					ProgressSnapshot p = runState.progress;
+					telemetry.commitScan(partialRoot, p.files(), p.bytes(), runState.permDeniedCount, "stopped");
+					nodeColors.onScanComplete();
+					refreshTable();
+					redrawWith("scan-stopped");
+				});
+			}
+
+			@Override
+			public void onError(Throwable t) {
+				if (runState != activeScanState)
+					return;
+				Platform.runLater(() -> {
+					if (runState != activeScanState)
+						return;
+					scanning = false;
+					liveTicker.stop();
+					stopStrategyPulse();
+					ProgressSnapshot p = runState.progress;
+					telemetry.commitScan(null, p.files(), p.bytes(), runState.permDeniedCount, "error");
+					runState.progress = new ProgressSnapshot(p.files(), p.bytes(), "Scan failed: " + t.getMessage());
 					redrawWith("scan-error");
 				});
 			}
@@ -1199,18 +1325,19 @@ public final class DiskView {
 	}
 
 	/**
-	 * Builds the synthetic "Hidden" subtree from {@link #cachedHidden} and attaches it as a child of
+	 * Builds the synthetic "Hidden" subtree from {@code runState.cachedHidden} and attaches it as a child of
 	 * {@code scanRootNode}. The Hidden node itself and its children carry zero scanned bytes and no on-disk path, but
 	 * their {@code totalBytes} is set so the sunburst renders them like any other sector. {@code scanRootNode}'s
 	 * {@code totalBytes} is bumped by Hidden's bytes so children fractions sum to 1.
 	 */
-	private void injectHiddenInto(DirectoryNode scanRootNode) {
-		MacHiddenSpace.HiddenSpace h = cachedHidden;
+	private void injectHiddenInto(DirectoryNode scanRootNode, ScanRunState runState) {
+		MacHiddenSpace.HiddenSpace h = runState.cachedHidden;
 		if (h == null)
 			return;
-		if (h.totalBytes() <= 0 && h.localSnapshotCount() == 0 && lastPermDeniedCount == 0)
+		long permDenied = runState.permDeniedCount;
+		if (h.totalBytes() <= 0 && h.localSnapshotCount() == 0 && permDenied == 0)
 			return;
-		if (hiddenNode != null)
+		if (runState.hiddenNode != null)
 			return; // already injected (e.g. at scan start)
 
 		// Use addChild() throughout so each synthetic node attaches to the parent's actual children
@@ -1218,8 +1345,7 @@ public final class DiskView {
 		// dropped the node into a throw-away list — same bug as injectFileChildrenInto.)
 		DirectoryNode hidden = scanRootNode.addChild("Hidden", null);
 		hidden.markDone();
-		hiddenNode = hidden;
-		nodeColors.setHiddenNode(hidden);
+		runState.hiddenNode = hidden;
 
 		DirectoryNode otherVols = hidden.addChild("Other volumes", null);
 		otherVols.addSyntheticBytes(h.otherVolumesBytes());
@@ -1232,7 +1358,7 @@ public final class DiskView {
 		other.addSyntheticBytes(h.residualBytes());
 		other.markDone();
 
-		if (lastPermDeniedCount > 0) {
+		if (permDenied > 0) {
 			DirectoryNode notAccess = hidden.addChild("Not accessible", null);
 			notAccess.markDone();
 		}
@@ -1254,7 +1380,8 @@ public final class DiskView {
 	}
 
 	void refreshTable() {
-		contentsPane.refresh(viewRoot, scanRoot, hiddenNode, lastPermDeniedCount);
+		ScanRunState state = activeScanState;
+		contentsPane.refresh(viewRoot, scanRoot, state.hiddenNode, state.permDeniedCount);
 	}
 
 	/**
@@ -1368,9 +1495,7 @@ public final class DiskView {
 		// Pre-compute the before- and after-layouts; the sunburst lerps between them.
 		double w = canvas.getWidth();
 		double h = canvas.getHeight();
-		RenderContext before = new RenderContext(scanRoot, viewRoot, hiddenNode, hoverNode, hoveringHub,
-				hoveringFreeSpace, hoveringUnaccounted, hideFreeSpace, target, scanning, progressFiles, progressBytes,
-				progressPath, scanner.hubState());
+		RenderContext before = buildRenderContext(activeScanState);
 		Map<DirectoryNode, SunburstVisualization.Layout> oldL = sunburst.computeLayout(viewRoot, w, h, before);
 		DirectoryNode previousViewRoot = viewRoot;
 
@@ -1380,9 +1505,7 @@ public final class DiskView {
 		refreshTable();
 		rebuildBreadcrumb();
 
-		RenderContext after = new RenderContext(scanRoot, viewRoot, hiddenNode, hoverNode, hoveringHub,
-				hoveringFreeSpace, hoveringUnaccounted, hideFreeSpace, target, scanning, progressFiles, progressBytes,
-				progressPath, scanner.hubState());
+		RenderContext after = buildRenderContext(activeScanState);
 		Map<DirectoryNode, SunburstVisualization.Layout> newL = sunburst.computeLayout(viewRoot, w, h, after);
 		sunburst.beginAnimation(previousViewRoot, viewRoot, oldL, newL);
 		// Make sure the root has focus so keyboard shortcuts work after a drill.
@@ -1444,16 +1567,12 @@ public final class DiskView {
 		if (currentVisualization == sunburst) {
 			// Compute old layout before the flag flips, new layout after, then animate between them.
 			double w = canvas.getWidth(), h = canvas.getHeight();
-			RenderContext before = new RenderContext(scanRoot, viewRoot, hiddenNode, hoverNode, hoveringHub,
-					hoveringFreeSpace, hoveringUnaccounted, hideFreeSpace, target, scanning, progressFiles,
-					progressBytes, progressPath, scanner.hubState());
+			RenderContext before = buildRenderContext(activeScanState);
 			Map<DirectoryNode, SunburstVisualization.Layout> oldL = sunburst.computeLayout(viewRoot, w, h, before);
 			hideFreeSpace = !hideFreeSpace;
 			if (hideFreeSpace)
 				hoveringFreeSpace = false;
-			RenderContext after = new RenderContext(scanRoot, viewRoot, hiddenNode, hoverNode, hoveringHub,
-					hoveringFreeSpace, hoveringUnaccounted, hideFreeSpace, target, scanning, progressFiles,
-					progressBytes, progressPath, scanner.hubState());
+			RenderContext after = buildRenderContext(activeScanState);
 			Map<DirectoryNode, SunburstVisualization.Layout> newL = sunburst.computeLayout(viewRoot, w, h, after);
 			sunburst.beginAnimation(viewRoot, viewRoot, oldL, newL);
 		} else {
@@ -1480,7 +1599,7 @@ public final class DiskView {
 		// hidden state onto the new resolver, same as cycleColoringMode does.
 		NodeColorResolver fresh = currentColoringMode.createResolver(newScheme, this::sortedRank);
 		fresh.setScanRoot(scanRoot);
-		fresh.setHiddenNode(hiddenNode);
+		fresh.setHiddenNode(activeScanState.hiddenNode);
 		if (!scanning && scanRoot != null) {
 			fresh.onScanComplete();
 		}
@@ -1521,7 +1640,7 @@ public final class DiskView {
 		NodeColorResolver fresh = next.createResolver(scheme, this::sortedRank);
 		// Replay lifecycle state so the new resolver matches what the old one was holding.
 		fresh.setScanRoot(scanRoot);
-		fresh.setHiddenNode(hiddenNode);
+		fresh.setHiddenNode(activeScanState.hiddenNode);
 		if (!scanning && scanRoot != null) {
 			fresh.onScanComplete();
 		}
@@ -1624,7 +1743,7 @@ public final class DiskView {
 		} finally {
 			int siteCount = (currentVisualization != null) ? currentVisualization.lastRenderSiteCount() : 0;
 			telemetry.finishRender(renderEvent, currentMode, (int) canvas.getWidth(), (int) canvas.getHeight(),
-					progressFiles, siteCount);
+					activeScanState.progress.files(), siteCount);
 		}
 	}
 
@@ -1640,9 +1759,7 @@ public final class DiskView {
 		// sizes shift as the scan progresses.
 		rankCache.clear();
 
-		RenderContext ctx = new RenderContext(scanRoot, viewRoot, hiddenNode, hoverNode, hoveringHub, hoveringFreeSpace,
-				hoveringUnaccounted, hideFreeSpace, target, scanning, progressFiles, progressBytes, progressPath,
-				scanner.hubState());
+		RenderContext ctx = buildRenderContext(activeScanState);
 		try {
 			currentVisualization.render(g, w, h, ctx);
 		} catch (RuntimeException ex) {

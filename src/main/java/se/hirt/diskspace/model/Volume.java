@@ -35,16 +35,43 @@ import java.util.List;
 import java.util.Map;
 
 public record Volume(String displayName, String deviceName, Path root, long totalBytes, long usableBytes,
-                     long usedBytes, String fsType, StorageProfile storageProfile) {
+                     long usedBytes, String fsType, StorageProfile storageProfile, boolean volumeRoot) {
 
 	private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(Volume.class.getName());
+
+	public Volume(
+			String displayName, String deviceName, Path root,
+			long totalBytes, long usableBytes, long usedBytes,
+			String fsType, StorageProfile storageProfile) {
+		this(displayName, deviceName, root, totalBytes, usableBytes, usedBytes, fsType, storageProfile, true);
+	}
 
 	public double usedFraction() {
 		return totalBytes == 0 ? 0.0 : (double) usedBytes / (double) totalBytes;
 	}
 
 	public Volume withStorageProfile(StorageProfile profile) {
-		return new Volume(displayName, deviceName, root, totalBytes, usableBytes, usedBytes, fsType, profile);
+		return new Volume(displayName, deviceName, root, totalBytes, usableBytes, usedBytes, fsType, profile, volumeRoot);
+	}
+
+	/**
+	 * Re-queries backing {@link FileStore} capacity when {@code volumeRoot == true}, preserving macOS APFS per-volume
+	 * usage semantics via {@link #computeUsedBytes(Path, long, long)}. Returns {@code this} unchanged when
+	 * {@code !volumeRoot} or if the store cannot be queried.
+	 * <p><b>May block on unresponsive media</b> — call off the JavaFX Application Thread.
+	 */
+	public Volume refreshSpace() {
+		if (!volumeRoot || root == null)
+			return this;
+		try {
+			FileStore store = Files.getFileStore(root);
+			long total = store.getTotalSpace();
+			long usable = store.getUsableSpace();
+			long used = computeUsedBytes(root, total, usable);
+			return new Volume(displayName, deviceName, root, total, usable, used, fsType, storageProfile, true);
+		} catch (Exception ignore) {
+			return this;
+		}
 	}
 
 	/**

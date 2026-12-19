@@ -31,32 +31,47 @@ package se.hirt.diskspace.scan;
 import se.hirt.diskspace.model.DirectoryNode;
 
 import java.io.IOException;
-import java.nio.file.*;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.FileSystems;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RecursiveAction;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * The disk-space scanner. Each directory becomes one {@link RecursiveAction}; subdirectories are forked into a per-scan
- * {@link ForkJoinPool} so multiple subtrees grow concurrently. Work-stealing balances skewed trees automatically — a
- * worker that finishes a shallow branch grabs unstarted subtree tasks from a busier worker's deque.
+ * The cross-platform disk-space scanner. Each directory becomes one {@link RecursiveAction}; subdirectories are forked
+ * into a per-scan {@link ForkJoinPool} so multiple subtrees grow concurrently. Work-stealing balances skewed trees
+ * automatically — a worker that finishes a shallow branch grabs unstarted subtree tasks from a busier worker's deque.
  * <p>Reads {@code unix:size,blocks,fileKey,isRegularFile,isDirectory} in a single
- * {@code Files.readAttributes} call, cutting per-file syscalls in half on macOS/Linux relative to the obvious
- * {@code BasicFileAttributes} + separate {@code unix:blocks} pattern. Falls back to {@link BasicFileAttributes} on
- * Windows where the unix view is unsupported.
- * <p>Cancellation is cooperative: each task checks {@link #cancelled} at entry and on every
- * directory entry. The pool is shut down in {@code finally} once the root task returns.
+ * {@code Files.readAttributes} call when supported, falling back to {@link BasicFileAttributes} on Windows (no unix
+ * view) and on JDK 25+ (where {@code unix:blocks} is absent).
+ * <p>Single-use per {@link Scanner} contract. Cooperative {@link #stopScan()} and {@link #cancel()} abort in-flight
+ * tasks and wait for every worker thread in the {@link ForkJoinPool} to terminate before sorting or dispatching any
+ * terminal callback.
  */
 public final class ParallelDirectoryScanner implements Scanner {
+
+	@FunctionalInterface
+	interface DirectoryOpener {
+		DirectoryStream<Path> open(Path dir) throws IOException;
+	}
 
 	private static final Logger LOG = Logger.getLogger(ParallelDirectoryScanner.class.getName());
 
@@ -67,70 +82,141 @@ public final class ParallelDirectoryScanner implements Scanner {
 	 * files" aggregate sector. 1 GB decimal.
 	 */
 	private static final long LARGE_FILE_THRESHOLD_BYTES = 1_000_000_000L;
+	private static final int MAX_PARALLELISM = 0x7fff;
+
+	private static final int OUTCOME_RUNNING = 0;
+	private static final int OUTCOME_CANCELLED = 1;
+	private static final int OUTCOME_DISPATCHED = 2;
 
 	private final int parallelism;
-	private volatile boolean cancelled;
+	private final DirectoryOpener directoryOpener;
+	private final AtomicBoolean started = new AtomicBoolean();
+	private final AtomicInteger outcome = new AtomicInteger(OUTCOME_RUNNING);
+	private volatile boolean stopped;
 	private volatile ForkJoinPool pool;
 	private volatile Thread coordinator;
 
 	/**
 	 * @param parallelism
-	 * 		size of the per-scan ForkJoinPool. {@code 1} runs sequentially (right for spinning disks where the kernel can
-	 * 		do readahead and concurrent threads only cost seeks); higher values exploit metadata-throughput parallelism on
-	 * 		SSD/NVMe and hide RTT on network filesystems. See {@link Scanner#forVolume} for the mapping by storage
-	 * 		profile.
+	 * 		size of the per-scan ForkJoinPool ({@code 1..32767}). {@code 1} runs sequentially (right for spinning disks
+	 * 		where the kernel can do readahead and concurrent threads only cost seeks); higher values exploit
+	 * 		metadata-throughput parallelism on SSD/NVMe and hide RTT on network filesystems. See {@link Scanner#forVolume}
+	 * 		for the mapping by storage profile.
 	 */
 	public ParallelDirectoryScanner(int parallelism) {
-		if (parallelism < 1)
-			throw new IllegalArgumentException("parallelism must be >= 1, got " + parallelism);
+		this(parallelism, Files::newDirectoryStream);
+	}
+
+	ParallelDirectoryScanner(int parallelism, DirectoryOpener directoryOpener) {
+		if (parallelism < 1 || parallelism > MAX_PARALLELISM)
+			throw new IllegalArgumentException(
+					"parallelism must be in 1.." + MAX_PARALLELISM + ", got " + parallelism);
 		this.parallelism = parallelism;
+		this.directoryOpener = Objects.requireNonNull(directoryOpener, "directoryOpener");
+	}
+
+	@Override
+	public boolean usesPhysicalSize() {
+		return UNIX_STAT_SUPPORTED;
+	}
+
+	@Override
+	public boolean supportsStopScan() {
+		return true;
+	}
+
+	private boolean isCancelled() {
+		return outcome.get() == OUTCOME_CANCELLED;
+	}
+
+	private boolean shouldStop() {
+		return stopped || isCancelled();
 	}
 
 	@Override
 	public void scan(Path rootPath, ScanListener listener) {
-		cancelled = false;
+		Objects.requireNonNull(rootPath, "rootPath");
+		Objects.requireNonNull(listener, "listener");
+		if (!started.compareAndSet(false, true)) {
+			throw new IllegalStateException("ParallelDirectoryScanner instances are single-use");
+		}
 		DirectoryNode root = new DirectoryNode(null, displayName(rootPath), rootPath);
 		listener.onStart(root);
 		String strategy = parallelism == 1 ? "sequential" : "parallel";
 		LOG.info(() -> "Scan start: " + rootPath + " (strategy=" + strategy + " parallelism=" + parallelism + ")");
 		long startNanos = System.nanoTime();
 
-		coordinator = new Thread(() -> {
-			ScanContext ctx;
-			try {
-				ctx = new ScanContext(rootPath, root, listener);
-			} catch (IOException e) {
-				if (!cancelled)
-					listener.onError(e);
+		Thread coord = new Thread(() -> {
+			if (isCancelled())
 				return;
-			}
-			ForkJoinPool fjp = new ForkJoinPool(parallelism);
-			pool = fjp;
+			Throwable failure = null;
+			long denied = 0L;
 			try {
-				fjp.invoke(new DirScanTask(rootPath, root, ctx));
-				if (!cancelled) {
+				ScanContext ctx = new ScanContext(rootPath, root, listener);
+				ForkJoinPool fjp = new ForkJoinPool(parallelism);
+				pool = fjp;
+				try {
+					if (shouldStop()) {
+						fjp.shutdownNow();
+					} else {
+						try {
+							fjp.invoke(new DirScanTask(rootPath, root, ctx));
+						} catch (Throwable t) {
+							if (!shouldStop()) {
+								failure = t;
+							}
+						}
+					}
+				} finally {
+					fjp.shutdownNow();
+					awaitTerminationUninterruptibly(fjp);
+				}
+				if (failure == null && !isCancelled()) {
 					finishUnscanned(root);
 					root.sortBySizeRecursive();
-					long denied = ctx.permDeniedCount.sum();
-					if (denied > 0)
-						listener.onPermissionsDenied(denied);
-					ScanTiming.log(LOG, rootPath, root, startNanos, strategy + "(" + parallelism + ")");
-					listener.onComplete(root);
+					denied = ctx.permDeniedCount.sum();
 				}
-			} catch (Throwable t) {
-				if (!cancelled)
-					listener.onError(t);
-			} finally {
-				fjp.shutdownNow();
+			} catch (Throwable setupOrFinalizeFailure) {
+				failure = setupOrFinalizeFailure;
+			}
+
+			// Single atomic winner between cancel() (RUNNING -> CANCELLED) and terminal dispatch
+			// (RUNNING -> DISPATCHED). Terminal callbacks run outside the failure handler so an exception
+			// thrown by the caller's listener itself never triggers a second callback.
+			if (!outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_DISPATCHED)) {
+				return;
+			}
+			if (failure != null) {
+				listener.onError(failure);
+				return;
+			}
+			if (denied > 0) {
+				listener.onPermissionsDenied(denied);
+			}
+			if (stopped) {
+				ScanTiming.log(LOG, rootPath, root, startNanos, strategy + "-stopped(" + parallelism + ")");
+				listener.onStopped(root);
+			} else {
+				ScanTiming.log(LOG, rootPath, root, startNanos, strategy + "(" + parallelism + ")");
+				listener.onComplete(root);
 			}
 		}, "DiskSpace-scan-" + rootPath);
-		coordinator.setDaemon(true);
-		coordinator.start();
+		coord.setDaemon(true);
+		coordinator = coord;
+		coord.start();
+	}
+
+	@Override
+	public void stopScan() {
+		stopped = true;
+		ForkJoinPool p = pool;
+		if (p != null)
+			p.shutdownNow();
 	}
 
 	@Override
 	public void cancel() {
-		cancelled = true;
+		outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_CANCELLED);
 		ForkJoinPool p = pool;
 		if (p != null)
 			p.shutdownNow();
@@ -139,8 +225,38 @@ public final class ParallelDirectoryScanner implements Scanner {
 			c.interrupt();
 	}
 
+	boolean areWorkersTerminated() {
+		ForkJoinPool p = pool;
+		return p == null || p.isTerminated();
+	}
+
+	boolean awaitCoordinatorTermination(long timeout, TimeUnit unit) throws InterruptedException {
+		Thread c = coordinator;
+		if (c == null)
+			return true;
+		c.join(unit.toMillis(timeout));
+		return !c.isAlive();
+	}
+
+	private static void awaitTerminationUninterruptibly(ForkJoinPool fjp) {
+		boolean interrupted = false;
+		try {
+			while (!fjp.isTerminated()) {
+				try {
+					fjp.awaitTermination(1, TimeUnit.DAYS);
+				} catch (InterruptedException ie) {
+					interrupted = true;
+				}
+			}
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
 	/** Per-scan shared state — the things every {@link DirScanTask} needs access to. */
-	private static final class ScanContext {
+	private final class ScanContext {
 		final Path rootPath;
 		final DirectoryNode rootNode;
 		final ScanListener listener;
@@ -165,13 +281,17 @@ public final class ParallelDirectoryScanner implements Scanner {
 		}
 
 		void maybeEmitProgress(String path) {
+			if (shouldStop())
+				return;
 			long now = System.nanoTime();
 			synchronized (progressLock) {
 				if (now - lastProgressNanos <= PROGRESS_INTERVAL_NANOS)
 					return;
 				lastProgressNanos = now;
 			}
-			listener.onProgress(rootNode.totalFileCount(), rootNode.totalBytes(), path);
+			if (!shouldStop()) {
+				listener.onProgress(rootNode.totalFileCount(), rootNode.totalBytes(), path);
+			}
 		}
 	}
 
@@ -192,15 +312,15 @@ public final class ParallelDirectoryScanner implements Scanner {
 
 		@Override
 		protected void compute() {
-			if (cancelled)
+			if (shouldStop())
 				return;
 			node.setScanning();
 			ctx.currentPath.set(dir.toString());
 
 			List<DirScanTask> subTasks = new ArrayList<>();
-			try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir)) {
+			try (DirectoryStream<Path> ds = directoryOpener.open(dir)) {
 				for (Path entry : ds) {
-					if (cancelled)
+					if (shouldStop())
 						break;
 					processEntry(entry, subTasks);
 				}
@@ -214,7 +334,7 @@ public final class ParallelDirectoryScanner implements Scanner {
 
 			ctx.maybeEmitProgress(dir.toString());
 
-			if (!subTasks.isEmpty() && !cancelled) {
+			if (!subTasks.isEmpty() && !shouldStop()) {
 				invokeAll(subTasks);
 			}
 
@@ -269,7 +389,7 @@ public final class ParallelDirectoryScanner implements Scanner {
 
 	/**
 	 * {@code true} iff this JDK accepts our optimized {@code unix:size,blocks,fileKey,isRegularFile,isDirectory}
-	 * attribute query. False on Windows (no unix view) and on JDK 25+ where {@code unix:blocks} was removed from the
+	 * attribute query. False on Windows (no unix view) and on JDK 25+ where {@code unix:blocks} is absent from the
 	 * supported attribute set — the JDK throws {@code IllegalArgumentException: 'blocks' not recognized} for every
 	 * {@code readAttributes} call. Detected once at class load by actually attempting the read against the current
 	 * working directory; the alternative — a per-file try/catch — cost ~243 exceptions/sec on Windows during a scan
@@ -292,10 +412,8 @@ public final class ParallelDirectoryScanner implements Scanner {
 	}
 
 	/**
-	 * Reads size, fileKey, and type bits in one syscall. On macOS/Linux pre-JDK-25 this also pulls {@code unix:blocks}
-	 * so the size we record is physical-on-disk (blocks × 512) rather than logical, matching the sequential scanner's
-	 * {@code physicalSize} behaviour. On Windows (no unix view) and on JDK 25+ (where {@code unix:blocks} was removed)
-	 * we fall back to {@link BasicFileAttributes} and lose the physical-vs-logical distinction.
+	 * Reads size, fileKey, and type bits in one syscall. When {@code unix:blocks} is available, records
+	 * physical-on-disk bytes (blocks × 512) rather than logical; otherwise falls back to {@link BasicFileAttributes}.
 	 */
 	private static EntryStat readStat(Path p) throws IOException {
 		if (UNIX_STAT_SUPPORTED) {

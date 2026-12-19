@@ -36,19 +36,22 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /**
  * Lists the mount points worth offering in the picker on Unix-like systems, where
- * {@link java.nio.file.FileSystem#getRootDirectories()} only ever returns {@code /}.
+ * {@link java.nio.file.FileSystem#getRootDirectories()} only ever returns {@code /}, and exposes the active Linux
+ * kernel mount points for fail-closed permanent-delete boundary checks.
  * <p>Everything here is cheap and non-blocking: it reads the kernel's mount table (Linux) or lists {@code /Volumes}
  * (macOS) without touching the mounted filesystems. Anything that needs a stat — {@link Volume#isSeparateMount} and
  * the size queries in {@link Volume#resolve} — runs later, on the picker's per-root background threads.
  */
-final class MountTable {
+public final class MountTable {
 	private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(MountTable.class.getName());
 
 	private static final Path LINUX_MOUNTINFO = Path.of("/proc/self/mountinfo");
@@ -86,6 +89,130 @@ final class MountTable {
 	}
 
 	private MountTable() {
+	}
+
+	/**
+	 * Returns every active mount point reported by {@code /proc/self/mountinfo} on Linux (including bind mounts,
+	 * pseudo-filesystems, and helper locations so permanent recursive deletion never crosses any mounted filesystem),
+	 * or {@link Set#of()} on non-Linux platforms.
+	 * <p>Fails closed on Linux: throws {@link IOException} if {@code /proc/self/mountinfo} cannot be read or parsed so
+	 * callers refuse permanent recursive deletion rather than proceeding without mount-boundary visibility.
+	 */
+	public static Set<Path> activeMountPoints() throws IOException {
+		if (!isLinux())
+			return Set.of();
+		return parseActiveMountPoints(readLines(LINUX_MOUNTINFO, fileNameCharset()));
+	}
+
+	static Set<Path> parseActiveMountPoints(List<String> lines) throws IOException {
+		Set<Path> out = new LinkedHashSet<>();
+		for (String rawLine : lines) {
+			String line = rawLine.endsWith("\r") ? rawLine.substring(0, rawLine.length() - 1) : rawLine;
+			if (line.isEmpty())
+				continue;
+			String mountPoint = parseStrictMountPoint(line);
+			try {
+				out.add(Path.of(mountPoint).toAbsolutePath().normalize());
+			} catch (InvalidPathException e) {
+				throw new IOException("Unrepresentable mount point in mountinfo: " + mountPoint, e);
+			}
+		}
+		if (out.isEmpty())
+			throw new IOException("No mount points found in mountinfo");
+		return Collections.unmodifiableSet(out);
+	}
+
+	/**
+	 * Strictly validates one {@code /proc/self/mountinfo} record per {@code proc_pid_mountinfo(5)} and returns its
+	 * unescaped absolute mount-point path, throwing {@link IOException} on any structural, escaping, encoding, or
+	 * relative-path anomaly so deletion boundary checks fail closed.
+	 */
+	private static String parseStrictMountPoint(String line) throws IOException {
+		if (line.indexOf('\uFFFD') >= 0 || line.indexOf('\0') >= 0) {
+			throw new IOException("Undecodable character in mountinfo line: " + line);
+		}
+		String[] f = line.split(" ", -1);
+		int sep = indexOfSeparator(f);
+		// Require the 6 fixed fields before '-', '-' itself, and exactly 3 trailing fields (fstype, source, superOpts).
+		if (sep < 6 || f.length != sep + 4) {
+			throw new IOException("Malformed mountinfo line (invalid field count or '-' separator): " + line);
+		}
+		// Only mount_source (f[sep + 2]) may legitimately be empty in Linux mountinfo (e.g. mount -t tmpfs "" /mnt/x).
+		for (int i = 0; i < f.length; i++) {
+			if (i != sep + 2 && f[i].isEmpty()) {
+				throw new IOException("Malformed mountinfo line (empty or double-spaced field): " + line);
+			}
+		}
+		if (!isUnsignedDecimal(f[0]) || !isUnsignedDecimal(f[1]) || !isDevicePair(f[2])) {
+			throw new IOException("Malformed mountinfo IDs or major:minor device in line: " + line);
+		}
+		if (!isMountOptions(f[5]) || !isMountOptions(f[sep + 3])) {
+			throw new IOException("Invalid mount or superblock options in mountinfo line: " + line);
+		}
+		for (int i = 6; i < sep; i++) {
+			if (isMountOptions(f[i]) || f[i].startsWith("/")) {
+				throw new IOException("Unexpected token in optional fields (possible unescaped space in path): " + line);
+			}
+		}
+		String root = unescapeStrict(f[3], line);
+		if (root.isEmpty()) {
+			throw new IOException("Empty root field in mountinfo line: " + line);
+		}
+		String mountPoint = unescapeStrict(f[4], line);
+		if (!mountPoint.startsWith("/")) {
+			throw new IOException("Non-absolute mount point in mountinfo line: " + line);
+		}
+		return mountPoint;
+	}
+
+	private static boolean isMountOptions(String s) {
+		return "ro".equals(s) || "rw".equals(s)
+				|| (s.length() > 3 && (s.startsWith("ro,") || s.startsWith("rw,")));
+	}
+
+	private static boolean isUnsignedDecimal(String s) {
+		if (s.isEmpty())
+			return false;
+		for (int i = 0; i < s.length(); i++) {
+			char c = s.charAt(i);
+			if (c < '0' || c > '9')
+				return false;
+		}
+		return true;
+	}
+
+	private static boolean isDevicePair(String s) {
+		int colon = s.indexOf(':');
+		if (colon <= 0 || colon >= s.length() - 1 || s.indexOf(':', colon + 1) >= 0)
+			return false;
+		return isUnsignedDecimal(s.substring(0, colon)) && isUnsignedDecimal(s.substring(colon + 1));
+	}
+
+	private static String unescapeStrict(String s, String rawLine) throws IOException {
+		if (s.indexOf('\\') < 0)
+			return s;
+		StringBuilder sb = new StringBuilder(s.length());
+		for (int i = 0; i < s.length(); i++) {
+			char c = s.charAt(i);
+			if (c == '\\') {
+				if (!isOctal(s, i + 1)) {
+					throw new IOException("Invalid octal escape in mountinfo line: " + rawLine);
+				}
+				int val = Integer.parseInt(s.substring(i + 1, i + 4), 8);
+				if (val == 0 || val > 0xFF) {
+					throw new IOException("Out-of-range octal escape in mountinfo line: " + rawLine);
+				}
+				sb.append((char) val);
+				i += 3;
+			} else {
+				sb.append(c);
+			}
+		}
+		return sb.toString();
+	}
+
+	private static boolean isLinux() {
+		return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux");
 	}
 
 	/**

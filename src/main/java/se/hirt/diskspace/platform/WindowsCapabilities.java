@@ -105,6 +105,11 @@ public final class WindowsCapabilities {
 			}
 
 			@Override
+			public boolean relaunchElevated(List<String> args) {
+				return WindowsElevation.relaunchElevated(args);
+			}
+
+			@Override
 			public void dropToBackupPrivileges() {
 				WindowsElevation.dropToBackupPrivileges();
 			}
@@ -127,5 +132,9 @@ public final class WindowsCapabilities {
 
 	static Capabilities.Trash trash() {
 		return WindowsTrash.INSTANCE;
+	}
+
+	static Capabilities.FileInspector fileInspector() {
+		return DefaultFileInspector.INSTANCE;
 	}
 }

@@ -40,10 +40,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.RecursiveAction;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.logging.Logger;
@@ -117,69 +121,139 @@ public final class MacBulkScanner implements Scanner {
 		return ImageInfo.inImageRuntimeCode();
 	}
 
+	private static final int MAX_PARALLELISM = 0x7fff;
+
+	private static final int OUTCOME_RUNNING = 0;
+	private static final int OUTCOME_CANCELLED = 1;
+	private static final int OUTCOME_DISPATCHED = 2;
+
 	private final int parallelism;
-	private volatile boolean cancelled;
+	private final AtomicBoolean started = new AtomicBoolean();
+	private final AtomicInteger outcome = new AtomicInteger(OUTCOME_RUNNING);
+	private volatile boolean stopped;
 	private volatile ForkJoinPool pool;
 	private volatile Thread coordinator;
 
 	/**
 	 * @param parallelism
-	 * 		size of the per-scan ForkJoinPool. {@code 1} runs sequentially (right for spinning external HDDs); higher
-	 * 		values exploit metadata-throughput parallelism on SSDs. Same per-storage-profile mapping
+	 * 		size of the per-scan ForkJoinPool ({@code 1..32767}). {@code 1} runs sequentially (right for spinning external
+	 * 		HDDs); higher values exploit metadata-throughput parallelism on SSDs. Same per-storage-profile mapping
 	 *        {@link ParallelScannerProvider#parallelismFor(se.hirt.diskspace.model.StorageProfile)} uses.
 	 */
 	public MacBulkScanner(int parallelism) {
-		if (parallelism < 1)
-			throw new IllegalArgumentException("parallelism must be >= 1, got " + parallelism);
+		if (parallelism < 1 || parallelism > MAX_PARALLELISM)
+			throw new IllegalArgumentException(
+					"parallelism must be in 1.." + MAX_PARALLELISM + ", got " + parallelism);
 		this.parallelism = parallelism;
 	}
 
 	@Override
+	public boolean usesPhysicalSize() {
+		return true;
+	}
+
+	@Override
+	public boolean supportsStopScan() {
+		return true;
+	}
+
+	private boolean isCancelled() {
+		return outcome.get() == OUTCOME_CANCELLED;
+	}
+
+	private boolean shouldStop() {
+		return stopped || isCancelled();
+	}
+
+	@Override
 	public void scan(Path rootPath, ScanListener listener) {
-		cancelled = false;
+		Objects.requireNonNull(rootPath, "rootPath");
+		Objects.requireNonNull(listener, "listener");
+		if (!started.compareAndSet(false, true)) {
+			throw new IllegalStateException("MacBulkScanner instances are single-use");
+		}
 		DirectoryNode root = new DirectoryNode(null, displayName(rootPath), rootPath);
 		listener.onStart(root);
 		LOG.info(() -> "Scan start: " + rootPath + " (strategy=bulk parallelism=" + parallelism + ")");
 		long startNanos = System.nanoTime();
 
-		coordinator = new Thread(() -> {
-			long rootDev = readRootDevId(rootPath);
-			if (rootDev == ROOT_DEV_FAILED) {
-				if (!cancelled)
-					listener.onError(
-							new RuntimeException("getattrlist(root) failed; cannot start bulk scan of " + rootPath));
+		Thread coord = new Thread(() -> {
+			if (isCancelled())
 				return;
-			}
-			boolean isApfs = isApfsVolume(rootPath);
-			LOG.fine(() -> "Scan root fs detection: " + rootPath + " apfs=" + isApfs);
-			ScanContext ctx = new ScanContext(rootPath, root, listener, rootDev, isApfs);
-			ForkJoinPool fjp = new ForkJoinPool(parallelism);
-			pool = fjp;
+			Throwable failure = null;
+			long denied = 0L;
 			try {
-				fjp.invoke(new DirScanTask(rootPath, root, ctx));
-				if (!cancelled) {
+				long rootDev = readRootDevId(rootPath);
+				if (rootDev == ROOT_DEV_FAILED) {
+					throw new RuntimeException("getattrlist(root) failed; cannot start bulk scan of " + rootPath);
+				}
+				boolean isApfs = isApfsVolume(rootPath);
+				LOG.fine(() -> "Scan root fs detection: " + rootPath + " apfs=" + isApfs);
+				ScanContext ctx = new ScanContext(rootPath, root, listener, rootDev, isApfs);
+				ForkJoinPool fjp = new ForkJoinPool(parallelism);
+				pool = fjp;
+				try {
+					if (shouldStop()) {
+						fjp.shutdownNow();
+					} else {
+						try {
+							fjp.invoke(new DirScanTask(rootPath, root, ctx));
+						} catch (Throwable t) {
+							if (!shouldStop()) {
+								failure = t;
+							}
+						}
+					}
+				} finally {
+					fjp.shutdownNow();
+					awaitTerminationUninterruptibly(fjp);
+				}
+				if (failure == null && !isCancelled()) {
 					finishUnscanned(root);
 					root.sortBySizeRecursive();
-					long denied = ctx.permDeniedCount.sum();
-					if (denied > 0)
-						listener.onPermissionsDenied(denied);
-					ScanTiming.log(LOG, rootPath, root, startNanos, "bulk(" + parallelism + ")");
-					listener.onComplete(root);
+					denied = ctx.permDeniedCount.sum();
 				}
-			} catch (Throwable t) {
-				if (!cancelled)
-					listener.onError(t);
-			} finally {
-				fjp.shutdownNow();
+			} catch (Throwable setupOrFinalizeFailure) {
+				failure = setupOrFinalizeFailure;
+			}
+
+			// Single atomic winner between cancel() (RUNNING -> CANCELLED) and terminal dispatch
+			// (RUNNING -> DISPATCHED). Terminal callbacks run outside the failure handler so an exception
+			// thrown by the caller's listener itself never triggers a second callback.
+			if (!outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_DISPATCHED)) {
+				return;
+			}
+			if (failure != null) {
+				listener.onError(failure);
+				return;
+			}
+			if (denied > 0) {
+				listener.onPermissionsDenied(denied);
+			}
+			if (stopped) {
+				ScanTiming.log(LOG, rootPath, root, startNanos, "bulk-stopped(" + parallelism + ")");
+				listener.onStopped(root);
+			} else {
+				ScanTiming.log(LOG, rootPath, root, startNanos, "bulk(" + parallelism + ")");
+				listener.onComplete(root);
 			}
 		}, "DiskSpace-bulk-" + rootPath);
-		coordinator.setDaemon(true);
-		coordinator.start();
+		coord.setDaemon(true);
+		coordinator = coord;
+		coord.start();
+	}
+
+	@Override
+	public void stopScan() {
+		stopped = true;
+		ForkJoinPool p = pool;
+		if (p != null)
+			p.shutdownNow();
 	}
 
 	@Override
 	public void cancel() {
-		cancelled = true;
+		outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_CANCELLED);
 		ForkJoinPool p = pool;
 		if (p != null)
 			p.shutdownNow();
@@ -188,12 +262,29 @@ public final class MacBulkScanner implements Scanner {
 			c.interrupt();
 	}
 
+	private static void awaitTerminationUninterruptibly(ForkJoinPool fjp) {
+		boolean interrupted = false;
+		try {
+			while (!fjp.isTerminated()) {
+				try {
+					fjp.awaitTermination(1, TimeUnit.DAYS);
+				} catch (InterruptedException ie) {
+					interrupted = true;
+				}
+			}
+		} finally {
+			if (interrupted) {
+				Thread.currentThread().interrupt();
+			}
+		}
+	}
+
 	// ── Per-scan state ────────────────────────────────────────────────────
 
 	/** Sentinel returned by {@link #readRootDevId} when the getattrlist call fails. */
 	private static final long ROOT_DEV_FAILED = -1L;
 
-	private static final class ScanContext {
+	private final class ScanContext {
 		final Path rootPath;
 		final DirectoryNode rootNode;
 		final ScanListener listener;
@@ -235,13 +326,17 @@ public final class MacBulkScanner implements Scanner {
 		}
 
 		void maybeEmitProgress(String path) {
+			if (shouldStop())
+				return;
 			long now = System.nanoTime();
 			synchronized (progressLock) {
 				if (now - lastProgressNanos <= PROGRESS_INTERVAL_NANOS)
 					return;
 				lastProgressNanos = now;
 			}
-			listener.onProgress(rootNode.totalFileCount(), rootNode.totalBytes(), path);
+			if (!shouldStop()) {
+				listener.onProgress(rootNode.totalFileCount(), rootNode.totalBytes(), path);
+			}
 		}
 	}
 
@@ -338,7 +433,7 @@ public final class MacBulkScanner implements Scanner {
 
 		@Override
 		protected void compute() {
-			if (cancelled)
+			if (shouldStop())
 				return;
 			node.setScanning();
 			ctx.currentPath.set(dir.toString());
@@ -372,7 +467,7 @@ public final class MacBulkScanner implements Scanner {
 
 			ctx.maybeEmitProgress(dir.toString());
 
-			if (!subTasks.isEmpty() && !cancelled)
+			if (!subTasks.isEmpty() && !shouldStop())
 				invokeAll(subTasks);
 
 			node.markDone();
@@ -399,7 +494,7 @@ public final class MacBulkScanner implements Scanner {
 				writeAttrList(alist, commonAttrs, fileAttrs, cmnextAttrs);
 				long opts = Darwin.FSOPT_PACK_INVAL_ATTRS | (ctx.isApfs ? Darwin.FSOPT_ATTR_CMN_EXTENDED : 0);
 
-				while (!cancelled) {
+				while (!shouldStop()) {
 					int count = Darwin.getattrlistbulk(fd, alist, buf, BULK_BUFFER_SIZE, opts);
 					if (count == 0)
 						break;  // end of directory
@@ -411,7 +506,7 @@ public final class MacBulkScanner implements Scanner {
 
 					int offset = 0;
 					for (int i = 0; i < count; i++) {
-						if (cancelled)
+						if (shouldStop())
 							break;
 						int entryLen = buf.readInt(offset);
 						if (entryLen <= 0 || offset + entryLen > BULK_BUFFER_SIZE)
