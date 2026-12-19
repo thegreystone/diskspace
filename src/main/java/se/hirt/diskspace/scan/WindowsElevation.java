@@ -128,6 +128,15 @@ public final class WindowsElevation {
 	 * successful return so the user isn't left with two windows.
 	 */
 	public static boolean relaunchElevated() {
+		return relaunchElevated(List.of());
+	}
+
+	/**
+	 * Spawns a new copy of the current process via {@code ShellExecuteW} with the {@code "runas"} verb, explicitly
+	 * forwarding {@code args} when non-empty (falling back to {@link ProcessHandle.Info#arguments()} when {@code args}
+	 * is empty, since GraalVM native-image on Windows does not always populate {@code ProcessHandle} argv).
+	 */
+	public static boolean relaunchElevated(List<String> args) {
 		if (!isAvailable())
 			return false;
 		ProcessHandle.Info info = ProcessHandle.current().info();
@@ -136,7 +145,9 @@ public final class WindowsElevation {
 			LOG.warning("relaunchElevated: ProcessHandle.command() unavailable; cannot self-relaunch");
 			return false;
 		}
-		String params = info.arguments().map(args -> joinArgs(List.of(args))).orElse("");
+		String params = (args != null && !args.isEmpty())
+				? joinArgs(args)
+				: info.arguments().map(a -> joinArgs(List.of(a))).orElse("");
 		LOG.fine(() -> "relaunchElevated: ShellExecute runas cmd=" + cmd + " params=" + params);
 
 		CCharPointer verb = Win32.allocWideString("runas");

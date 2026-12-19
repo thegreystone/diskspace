@@ -46,6 +46,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MountTableTest {
@@ -246,5 +247,65 @@ class MountTableTest {
 		List<Path> roots = MountTable.unixRoots();
 		assertEquals(Path.of("/"), roots.get(0));
 		assertEquals(roots.size(), new HashSet<>(roots).size());
+	}
+
+	@Test
+	void activeMountPointsIncludesSameDeviceBindMountsEscapedSpacesEmptySourceAndNsfs() throws IOException {
+		List<String> lines = new java.util.ArrayList<>(UBUNTU_DESKTOP);
+		lines.add("51 29 0:4 net:[4026531840] /run/netns/blue rw - nsfs nsfs rw");
+		// Empty mount_source (e.g. `mount -t tmpfs "" /mnt/empty-src`) produces two spaces between fstype and superOpts:
+		lines.add("412 30 0:58 / /mnt/empty-src rw,relatime shared:230 - tmpfs  rw,inode64");
+
+		var active = MountTable.parseActiveMountPoints(lines);
+		assertTrue(active.contains(Path.of("/").toAbsolutePath().normalize()));
+		assertTrue(active.contains(Path.of("/srv/projects").toAbsolutePath().normalize()),
+				"Same-device bind mount must remain in activeMountPoints for deletion safety");
+		assertTrue(active.contains(Path.of("/home/me/git").toAbsolutePath().normalize()),
+				"Same-device bind mount must remain in activeMountPoints for deletion safety");
+		assertTrue(active.contains(Path.of("/run/media/me/USB STICK").toAbsolutePath().normalize()));
+		assertTrue(active.contains(Path.of("/mnt/My Disk").toAbsolutePath().normalize()));
+		assertTrue(active.contains(Path.of("/tmp").toAbsolutePath().normalize()));
+		assertTrue(active.contains(Path.of("/run/netns/blue").toAbsolutePath().normalize()));
+		assertTrue(active.contains(Path.of("/mnt/empty-src").toAbsolutePath().normalize()));
+	}
+
+	@Test
+	void activeMountPointsFailsClosedOnAnyMalformedOrRelativeRecord() {
+		// Malformed shapes reproduced during W0-B review & re-review:
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("20 10 8:1 / relative rw - ext4 /dev/sda rw")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("20 10 8:1 / /truncated rw - ext4")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("20 10 8:1 / /this  path rw - ext4 /dev/sda rw")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("20 10 8:1 / /this path rw - ext4 /dev/sda rw")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("20 10 8:1 / /this shared:1 - ext4 /dev/sda rw")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("20 10 8:1 / /this rw rw - ext4 /dev/sda rw")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("20 10 8:1 / /mnt/disk rw - ext4 /dev/sda badopts")));
+
+		// Mixed valid root + single-space malformed mount path must reject the entire read:
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(List.of(
+				"30 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw",
+				"20 10 8:1 / /this path rw - ext4 /dev/sda rw")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(List.of(
+				"30 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw",
+				"40 30 259:2 /home/me/projects relative/bind rw - ext4 /dev/nvme0n1p2 rw")));
+
+		// Invalid escapes, undecodable U+FFFD, invalid IDs/device pair, and empty table:
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("20 10 8:1 / /mnt/bad\\8escape rw - ext4 /dev/sda rw")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("20 10 8:1 / /mnt/nul\\000here rw - ext4 /dev/sda rw")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("20 10 8:1 / /mnt/bad\uFFFDutf8 rw - ext4 /dev/sda rw")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("xx 10 8:1 / /mnt/disk rw - ext4 /dev/sda rw")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("20 10 8 / /mnt/disk rw - ext4 /dev/sda rw")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(List.of()));
 	}
 }

@@ -32,7 +32,24 @@ import se.hirt.diskspace.model.DirectoryNode;
 import se.hirt.diskspace.model.Volume;
 
 import java.nio.file.Path;
+import java.util.concurrent.atomic.AtomicReference;
 
+/**
+ * Single-use background filesystem scanner.
+ * <p><b>Lifecycle contract:</b>
+ * <ol>
+ *   <li><b>Single-use instances:</b> calling {@link #scan(Path, ScanListener)} more than once on the same instance
+ *       throws {@link IllegalStateException}. Callers must obtain a fresh {@code Scanner} per scan / rescan.</li>
+ *   <li><b>Post-worker terminal delivery:</b> non-cancelled runs deliver <em>exactly one</em> terminal callback
+ *       ({@link ScanListener#onComplete}, {@link ScanListener#onStopped}, or {@link ScanListener#onError}), strictly
+ *       after all worker threads have terminated and stopped mutating the {@link DirectoryNode} tree.</li>
+ *   <li><b>Silent cancellation &amp; resource safety:</b> {@link #cancel()} and terminal dispatch compete atomically;
+ *       if {@link #cancel()} wins before terminal dispatch is claimed, zero terminal callbacks are delivered, and
+ *       unmanaged memory / OS handles are never released before worker threads terminate.</li>
+ *   <li><b>Cancel supersedes stop:</b> calling {@link #cancel()} after {@link #stopScan()} suppresses
+ *       {@link ScanListener#onStopped}.</li>
+ * </ol>
+ */
 public interface Scanner {
 
 	/**
@@ -40,17 +57,52 @@ public interface Scanner {
 	 * available implementation per volume; {@link ScanStrategy#PARALLEL} forces the FS-walking scanner. Toggleable from
 	 * the picker UI (S key).
 	 */
-	java.util.concurrent.atomic.AtomicReference<ScanStrategy> PREFERENCE = new java.util.concurrent.atomic.AtomicReference<>(
-			ScanStrategy.AUTO);
+	AtomicReference<ScanStrategy> PREFERENCE = new AtomicReference<>(ScanStrategy.AUTO);
 
 	/**
 	 * Starts scanning {@code root} on a background thread. The listener's {@code onStart} fires synchronously with the
 	 * live, mutating tree before the thread is started — UI code can begin observing the root immediately. Other
 	 * callbacks fire on the scan thread; UI code is responsible for marshalling to the JavaFX Application Thread.
+	 *
+	 * @throws IllegalStateException
+	 * 		if {@code scan} has already been called on this {@code Scanner} instance
 	 */
 	void scan(Path root, ScanListener listener);
 
+	/**
+	 * Aborts the scan when the result is no longer wanted (tab closed, app shutdown, or superseded by a rescan).
+	 * Suppresses all terminal callbacks if invoked before terminal dispatch.
+	 */
 	void cancel();
+
+	/**
+	 * True when this scanner charges physical allocated on-disk bytes rather than logical EOF file sizes. Used by the
+	 * UI and {@link se.hirt.diskspace.platform.Capabilities.FileInspector} to keep table listings and post-delete byte
+	 * reconciliation consistent with the active scan tree.
+	 */
+	default boolean usesPhysicalSize() {
+		return false;
+	}
+
+	/**
+	 * True when this scanner supports cooperative early stopping via {@link #stopScan()}, keeping the partial tree
+	 * usable in the UI via {@link ScanListener#onStopped(DirectoryNode)}.
+	 */
+	default boolean supportsStopScan() {
+		return false;
+	}
+
+	/**
+	 * Requests cooperative early termination of an in-flight scan while keeping the partial tree collected so far. Once
+	 * worker threads drain and remaining nodes are marked {@code DONE} and sorted, delivers
+	 * {@link ScanListener#onStopped(DirectoryNode)} (unless {@link #cancel()} is subsequently called).
+	 *
+	 * @throws UnsupportedOperationException
+	 * 		when {@link #supportsStopScan()} is {@code false}
+	 */
+	default void stopScan() {
+		throw new UnsupportedOperationException("stopScan not supported by " + getClass().getName());
+	}
 
 	/**
 	 * Optional per-frame overrides for what the {@code DiskView} hub displays during a scan. Polled by the UI on every
@@ -91,8 +143,8 @@ public interface Scanner {
 	}
 
 	/**
-	 * Returns the scanner used for {@code volume} under the current {@link #PREFERENCE}. Selection (including the "user
-	 * forced MFT but volume isn't NTFS, fall back to parallel" semantics) is expressed declaratively by the
+	 * Returns a fresh single-use scanner for {@code volume} under the current {@link #PREFERENCE}. Selection (including
+	 * the "user forced MFT but volume isn't NTFS, fall back to parallel" semantics) is expressed declaratively by the
 	 * {@link ScannerProviders} list rather than as branchy code here.
 	 */
 	static Scanner forVolume(Volume volume) {
@@ -126,12 +178,19 @@ public interface Scanner {
 		/** Periodic progress, throttled by the scanner. {@code currentPath} may be null. */
 		void onProgress(long files, long bytes, String currentPath);
 
-		/** Called before {@link #onComplete} if any entries were inaccessible (permission denied). */
+		/** Called before {@link #onComplete} or {@link #onStopped} if any entries were inaccessible (permission denied). */
 		default void onPermissionsDenied(long count) {
 		}
 
 		/** Final tree (children sorted by size desc, recursively). */
 		void onComplete(DirectoryNode root);
+
+		/**
+		 * Partial tree after cooperative {@link Scanner#stopScan()}, delivered strictly after all worker threads have
+		 * terminated, remaining nodes are marked {@code DONE}, and children are sorted by size desc.
+		 */
+		default void onStopped(DirectoryNode partialRoot) {
+		}
 
 		void onError(Throwable t);
 	}
