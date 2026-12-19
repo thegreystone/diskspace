@@ -240,11 +240,10 @@ Settings; click "Don't ask again" to suppress. Even with FDA granted, a small re
 appear in the path hierarchy under `/`. DiskSpace looks under `/Volumes` for an entry whose inode matches the scan
 root and uses that name when found, otherwise falls back to the device node.
 
-**Trash vs permanent delete (JVM dev mode only).** Under `mvn javafx:run`, the deletion confirmation dialog reads
-"Move to Trash" — `java.awt.Desktop.MOVE_TO_TRASH` is available, and items can be restored from Finder. The released
-native binary doesn't initialise AWT (JavaFX native-image builds skip it on purpose), so trash isn't reachable and the
-dialog falls back to "Delete permanently". Items deleted from the native binary on macOS can't be restored from
-Finder.
+**Trash vs permanent delete.** Confirming staged deletions moves items to the Finder Trash via Foundation's
+`NSFileManager` (`trashItemAtURL:resultingItemURL:error:`) in both native and JVM runs without initializing AWT, so
+trashed items can be restored from Finder. Hold `Shift` when clicking **Move to Trash…** (or press `Shift`+`Del`) to
+bypass Trash and delete items permanently.
 
 **The `Hidden → Other` bucket includes purgeable space.** macOS doesn't expose its purgeable-space figure (Time
 Machine local snapshots, swap, sleepimage, system caches) through any shell command we can portably call from Java,

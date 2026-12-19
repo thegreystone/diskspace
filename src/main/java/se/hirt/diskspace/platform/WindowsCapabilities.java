@@ -124,4 +124,8 @@ public final class WindowsCapabilities {
 			}
 		};
 	}
+
+	static Capabilities.Trash trash() {
+		return WindowsTrash.INSTANCE;
+	}
 }

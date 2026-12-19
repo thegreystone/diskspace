@@ -33,8 +33,11 @@ import org.graalvm.nativeimage.Platforms;
 import org.graalvm.nativeimage.UnmanagedMemory;
 import org.graalvm.nativeimage.c.function.CFunction;
 import org.graalvm.nativeimage.c.function.CFunction.Transition;
+import org.graalvm.nativeimage.c.function.CFunctionPointer;
+import org.graalvm.nativeimage.c.function.InvokeCFunctionPointer;
 import org.graalvm.nativeimage.c.type.CCharPointer;
 import org.graalvm.nativeimage.c.type.CIntPointer;
+import org.graalvm.nativeimage.c.type.WordPointer;
 import org.graalvm.word.PointerBase;
 
 import java.nio.charset.StandardCharsets;
@@ -296,6 +299,52 @@ public final class Darwin {
 	public static native byte CFStringGetCString(
 			PointerBase string, CCharPointer buffer, long bufferSize, int encoding);
 
+	/**
+	 * {@code CFStringRef CFErrorCopyDescription(CFErrorRef err)}. Caller owns the returned string and must
+	 * {@link #CFRelease} it. Works on toll-free bridged {@code NSError *} instances returned by Foundation APIs.
+	 */
+	@CFunction(value = "CFErrorCopyDescription", transition = Transition.NO_TRANSITION)
+	public static native PointerBase CFErrorCopyDescription(PointerBase err);
+
+	// ── dynamic symbol lookup & Objective-C runtime (libSystem / libobjc) ─
+
+	/** {@code RTLD_DEFAULT} handle on Darwin ({@code (void *) -2}). */
+	public static final long RTLD_DEFAULT = -2L;
+
+	@CFunction(value = "dlsym", transition = Transition.NO_TRANSITION)
+	public static native PointerBase dlsym(PointerBase handle, CCharPointer symbol);
+
+	@CFunction(value = "objc_getClass", transition = Transition.NO_TRANSITION)
+	public static native PointerBase objc_getClass(CCharPointer name);
+
+	@CFunction(value = "sel_registerName", transition = Transition.NO_TRANSITION)
+	public static native PointerBase sel_registerName(CCharPointer str);
+
+	@CFunction(value = "objc_autoreleasePoolPush", transition = Transition.NO_TRANSITION)
+	public static native PointerBase objc_autoreleasePoolPush();
+
+	@CFunction(value = "objc_autoreleasePoolPop", transition = Transition.NO_TRANSITION)
+	public static native void objc_autoreleasePoolPop(PointerBase pool);
+
+	/** Typed {@code objc_msgSend} pointer for zero-argument object-returning selectors (e.g. {@code defaultManager}). */
+	public interface ObjcMsgSend0 extends CFunctionPointer {
+		@InvokeCFunctionPointer(transition = Transition.NO_TRANSITION)
+		PointerBase call(PointerBase receiver, PointerBase selector);
+	}
+
+	/**
+	 * Typed {@code objc_msgSend} pointer for
+	 * {@code -[NSFileManager trashItemAtURL:resultingItemURL:error:]} (returns Objective-C {@code BOOL}, 1 byte on
+	 * arm64 and x86_64). Uses {@link Transition#TO_NATIVE} because moving an item to Trash performs filesystem/FSEvents
+	 * I/O and must not hold up GC safepoints.
+	 */
+	public interface ObjcMsgSendTrash extends CFunctionPointer {
+		@InvokeCFunctionPointer
+		byte call(
+				PointerBase receiver, PointerBase selector, PointerBase url,
+				WordPointer outResultingUrl, WordPointer outError);
+	}
+
 	// ── IOKit ─────────────────────────────────────────────────────────────
 	//
 	// IOKit lets us walk the parent chain of an IOMedia node up to the underlying physical
@@ -413,12 +462,20 @@ public final class Darwin {
 	 * {@code "disk3s5"}). The CFString itself is not retained or released by this method.
 	 */
 	public static String cfStringToJava(PointerBase cfString) {
+		return cfStringToJava(cfString, 256);
+	}
+
+	/**
+	 * Reads a {@code CFStringRef} into a Java {@link String} via {@link #CFStringGetCString} (UTF-8) using a caller-
+	 * specified byte buffer size (useful for longer {@code NSError}/{@code CFError} descriptions). The CFString itself
+	 * is not retained or released by this method.
+	 */
+	public static String cfStringToJava(PointerBase cfString, int bufSize) {
 		// PointerBase is a GraalVM Word type, not a regular Object — `cfString == null` is
 		// a compile-error-equivalent ("Should not compare Word to Object") under Substrate's
 		// analyzer. isNull() is the only legal null-check.
-		if (cfString.isNull())
+		if (cfString.isNull() || bufSize <= 1)
 			return null;
-		final int bufSize = 256;
 		CCharPointer buf = UnmanagedMemory.malloc(bufSize);
 		try {
 			byte ok = CFStringGetCString(cfString, buf, bufSize, kCFStringEncodingUTF8);

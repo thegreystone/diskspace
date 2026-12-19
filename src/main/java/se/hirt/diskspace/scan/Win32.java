@@ -129,7 +129,7 @@ public final class Win32 {
 			HANDLE TokenHandle, int TokenInformationClass, PointerBase TokenInformation, int TokenInformationLength,
 			CIntPointer ReturnLength);
 
-	// ── shell32 ───────────────────────────────────────────────────────────
+	// ── shell32 / ole32 ───────────────────────────────────────────────────
 
 	/**
 	 * Returns {@code HINSTANCE} cast as a pointer-sized integer; {@code > 32} means success, {@code <= 32} means an
@@ -139,6 +139,21 @@ public final class Win32 {
 	public static native long ShellExecuteW(
 			HANDLE hwnd, CCharPointer lpOperation, CCharPointer lpFile,
 			CCharPointer lpParameters, CCharPointer lpDirectory, int nShowCmd);
+
+	/**
+	 * {@code int SHFileOperationW(LPSHFILEOPSTRUCTW lpFileOp)}. Uses the default {@link Transition#TO_NATIVE}
+	 * transition so shell Recycle Bin I/O (or an optional {@code FOF_WANTNUKEWARNING} prompt) on the delete worker
+	 * thread never stalls Substrate VM GC safepoints or the JavaFX UI thread. Call from a simple single-call wrapper
+	 * method without surrounding control flow so the prologue/epilogue nodes stay co-located.
+	 */
+	@CFunction(value = "SHFileOperationW")
+	public static native int SHFileOperationW(PointerBase lpFileOp);
+
+	@CFunction(value = "CoInitializeEx", transition = Transition.NO_TRANSITION)
+	public static native int CoInitializeEx(PointerBase pvReserved, int dwCoInit);
+
+	@CFunction(value = "CoUninitialize", transition = Transition.NO_TRANSITION)
+	public static native void CoUninitialize();
 
 	// ── helpers ───────────────────────────────────────────────────────────
 
@@ -157,6 +172,28 @@ public final class Win32 {
 		}
 		buf.write(s.length() * 2, (byte) 0);
 		buf.write(s.length() * 2 + 1, (byte) 0);
+		return buf;
+	}
+
+	/**
+	 * Allocates an unmanaged UTF-16LE buffer terminated with <em>two</em> {@code wchar_t} NULs ({@code \0\0}, 4 zero
+	 * bytes), as required by {@code SHFILEOPSTRUCTW.pFrom} ({@code PCZZWSTR}). Caller must
+	 * {@link UnmanagedMemory#free} when done.
+	 */
+	public static CCharPointer allocDoubleNullWideString(String s) {
+		int charCount = s.length() + 2; // +2 for double-null terminator
+		int byteCount = charCount * 2;
+		CCharPointer buf = UnmanagedMemory.malloc(byteCount);
+		for (int i = 0; i < s.length(); i++) {
+			char c = s.charAt(i);
+			buf.write(i * 2, (byte) (c & 0xFF));
+			buf.write(i * 2 + 1, (byte) ((c >> 8) & 0xFF));
+		}
+		int end = s.length() * 2;
+		buf.write(end, (byte) 0);
+		buf.write(end + 1, (byte) 0);
+		buf.write(end + 2, (byte) 0);
+		buf.write(end + 3, (byte) 0);
 		return buf;
 	}
 
