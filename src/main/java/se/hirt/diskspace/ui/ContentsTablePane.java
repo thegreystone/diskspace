@@ -1,0 +1,540 @@
+/*
+ * Copyright (C) 2026 Marcus Hirt
+ *
+ * This software is free:
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. The name of the author may not be used to endorse or promote products
+ *    derived from this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESSED OR
+ * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+ * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
+ * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+package se.hirt.diskspace.ui;
+
+import javafx.animation.KeyFrame;
+import javafx.animation.KeyValue;
+import javafx.animation.Timeline;
+import javafx.beans.property.SimpleStringProperty;
+import javafx.collections.FXCollections;
+import javafx.collections.ObservableList;
+import javafx.geometry.Pos;
+import javafx.scene.Cursor;
+import javafx.scene.control.Label;
+import javafx.scene.control.OverrunStyle;
+import javafx.scene.control.SelectionMode;
+import javafx.scene.control.TableCell;
+import javafx.scene.control.TableColumn;
+import javafx.scene.control.TableRow;
+import javafx.scene.control.TableView;
+import javafx.scene.control.Tooltip;
+import javafx.scene.input.ContextMenuEvent;
+import javafx.scene.input.KeyCode;
+import javafx.scene.input.KeyEvent;
+import javafx.scene.input.MouseButton;
+import javafx.scene.input.MouseEvent;
+import javafx.scene.layout.BorderPane;
+import javafx.scene.layout.StackPane;
+import javafx.scene.paint.Color;
+import javafx.scene.shape.Rectangle;
+import javafx.util.Duration;
+import se.hirt.diskspace.model.DirectoryNode;
+import se.hirt.diskspace.ui.DirectoryFileLoader.Entry;
+import se.hirt.diskspace.ui.PathActions.PathTarget;
+import se.hirt.diskspace.ui.theme.ColorScheme;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.function.Supplier;
+
+import static se.hirt.diskspace.ui.PathActions.css;
+
+/**
+ * Right-hand contents pane components for {@link DiskView}: the path header bar (with click-to-copy flash) and the
+ * contents {@link TableView} backed by {@link DirectoryFileLoader} and {@link TableSelectionKeeper}.
+ */
+final class ContentsTablePane {
+
+	interface Callbacks {
+		Color nodeColor(DirectoryNode node);
+
+		void drillInto(DirectoryNode node);
+
+		void emitUserAction(String key, String operation);
+
+		PathTarget headerTarget();
+
+		PathTarget entryTarget(Entry entry);
+
+		PathTarget selectionTarget(List<Entry> selection);
+	}
+
+	/**
+	 * Inline background reset prepended to every table cell's {@code setStyle}. Modena's default {@code .table-cell}
+	 * paints a two-layer background ({@code -fx-table-cell-border-color}, {@code -fx-background}) with matching insets
+	 * {@code 0, 0 0 1 0}. We replace the colors with a single transparent layer AND reset insets so the layer count
+	 * matches — without that insets are stale and modena's selection variant ends up still painting through. With both
+	 * cleared, the row tint set by the row factory shows at full width.
+	 */
+	private static final String CELL_TRANSPARENT_BG = "-fx-background-color: transparent; -fx-background-insets: 0; ";
+
+	private final Supplier<ColorScheme> scheme;
+	private final Callbacks callbacks;
+	private final DirectoryFileLoader fileLoader = new DirectoryFileLoader();
+
+	private final TableView<Entry> table = new TableView<>();
+	private final ObservableList<Entry> tableItems = FXCollections.observableArrayList();
+	private final Label rightHeader;
+	private final Label rightHeaderInfo;
+	private final Rectangle headerFlash;
+	private final BorderPane headerBar;
+
+	private Path currentHeaderPath;
+	/** Root whose rows are currently displayed; selection is only preserved within this directory. */
+	private DirectoryNode displayedTableRoot;
+
+	ContentsTablePane(
+			String initialDisplayName,
+			Supplier<ColorScheme> scheme,
+			List<Runnable> styleRefreshers,
+			PathContextMenu pathContextMenu,
+			Callbacks callbacks) {
+		this.scheme = scheme;
+		this.callbacks = callbacks;
+
+		configureTable(styleRefreshers, pathContextMenu);
+		table.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
+
+		rightHeader = new Label("  " + initialDisplayName);
+		styleRefreshers.add(() -> rightHeader.setStyle(
+				"-fx-text-fill: " + css(scheme.get().textMuted()) + ";" + "-fx-font-size: 11px; -fx-padding: 8 0 8 12;"));
+		// Keep the size/file-count tail visible when the path is long; ellipsize the head instead.
+		rightHeader.setTextOverrun(OverrunStyle.LEADING_ELLIPSIS);
+		rightHeader.setMaxWidth(Double.MAX_VALUE);
+		rightHeader.setCursor(Cursor.HAND);
+		Tooltip.install(rightHeader, new Tooltip("Click to copy path"));
+		rightHeader.setOnMouseClicked(e -> {
+			if (e.getButton() == MouseButton.PRIMARY)
+				copyHeaderPath();
+		});
+		pathContextMenu.install(rightHeader, e -> callbacks.headerTarget());
+
+		rightHeaderInfo = new Label("  —  scanning…");
+		styleRefreshers.add(() -> rightHeaderInfo.setStyle(
+				"-fx-text-fill: " + css(scheme.get().textMuted()) + ";" + "-fx-font-size: 11px; -fx-padding: 8 12 8 0;"));
+
+		// Flash overlay sits behind the path label and pulses on copy. Mouse-transparent so it
+		// doesn't intercept the click that triggered it.
+		headerFlash = new Rectangle();
+		styleRefreshers.add(() -> headerFlash.setFill(scheme.get().accent()));
+		headerFlash.setOpacity(0);
+		headerFlash.setMouseTransparent(true);
+		headerFlash.setArcWidth(4);
+		headerFlash.setArcHeight(4);
+		headerFlash.widthProperty().bind(rightHeader.widthProperty());
+		headerFlash.heightProperty().bind(rightHeader.heightProperty());
+
+		StackPane pathStack = new StackPane(headerFlash, rightHeader);
+		StackPane.setAlignment(rightHeader, Pos.CENTER_LEFT);
+		StackPane.setAlignment(headerFlash, Pos.CENTER_LEFT);
+		// Allow the stack (and the leading-ellipsized label inside) to shrink below its preferred width.
+		pathStack.setMinWidth(0);
+
+		// BorderPane gives `rightHeaderInfo` its preferred width unconditionally and lets `pathStack`
+		// fill the rest. The info label is therefore exactly content-sized, never squeezed when the
+		// path is long, never stretched when the path is short.
+		headerBar = new BorderPane();
+		headerBar.setCenter(pathStack);
+		headerBar.setRight(rightHeaderInfo);
+		BorderPane.setAlignment(rightHeaderInfo, Pos.CENTER_RIGHT);
+	}
+
+	TableView<Entry> table() {
+		return table;
+	}
+
+	ObservableList<Entry> items() {
+		return tableItems;
+	}
+
+	ObservableList<Entry> selectedItems() {
+		return table.getSelectionModel().getSelectedItems();
+	}
+
+	BorderPane headerBar() {
+		return headerBar;
+	}
+
+	DirectoryFileLoader fileLoader() {
+		return fileLoader;
+	}
+
+	void invalidateListedFiles() {
+		fileLoader.invalidate();
+	}
+
+	void selectAll() {
+		table.getSelectionModel().selectAll();
+	}
+
+	void clearSelection() {
+		table.getSelectionModel().clearSelection();
+		table.getFocusModel().focus(-1);
+		table.getProperties().remove(TableSelectionKeeper.FX_ANCHOR_KEY);
+	}
+
+	void resetForRescan() {
+		fileLoader.invalidate();
+		tableItems.clear();
+		clearSelection();
+		displayedTableRoot = null;
+	}
+
+	void refreshCells() {
+		table.refresh();
+	}
+
+	void refresh(DirectoryNode viewRoot, DirectoryNode scanRoot, DirectoryNode hiddenNode, long lastPermDeniedCount) {
+		if (viewRoot == null) {
+			tableItems.clear();
+			clearSelection();
+			displayedTableRoot = null;
+			fileLoader.invalidate();
+			rightHeader.setText("");
+			rightHeaderInfo.setText("");
+			currentHeaderPath = null;
+			rightHeader.setCursor(Cursor.DEFAULT);
+			return;
+		}
+		// Synthetic Hidden nodes have no on-disk path; show the name instead and skip the
+		// file count (it's always 0 for synthetic).
+		String headerLeft = viewRoot.path() != null ? viewRoot.path().toString() : viewRoot.name();
+		String headerRight = viewRoot.path() != null ? "   " + viewRoot.totalFileCount() + " files" : "";
+		// Inaccessible count is a scan-level concept; surface it only at the scan root
+		// so it doesn't read as "this directory has N inaccessible" while drilled in.
+		if (viewRoot == scanRoot && lastPermDeniedCount > 0) {
+			headerRight += "   ·   " + lastPermDeniedCount + " inaccessible";
+		}
+		rightHeader.setText("  " + headerLeft);
+		rightHeaderInfo.setText("  —  " + SizeFormat.format(viewRoot.totalBytes()) + headerRight);
+		currentHeaderPath = viewRoot.path();
+		rightHeader.setCursor(currentHeaderPath != null ? Cursor.HAND : Cursor.DEFAULT);
+
+		// Re-list immediate files only when the viewRoot itself changes; files of a fixed
+		// directory don't move during a scan.
+		List<Entry> currentFiles = fileLoader.filesFor(viewRoot);
+
+		// Combine current child directories with the cached file list, sort by size desc.
+		// Synthetic file-sector nodes (large files ≥ 1 GB, "Smaller files" aggregate) are skipped:
+		// they exist solely to give the sunburst / heatmap / Voronoi visualizations grey leaves
+		// for big files, but listFiles(viewRoot.path()) already returns those same files
+		// as real file rows. Including them here would double-represent every large file in the
+		// table — and worse, the delete-completion path treats any directory-style row as a real
+		// directory, so staging a synthetic node would route through parent.removeChild (which
+		// adjusts file counts) instead of parent.removeFile, leaving the actual file row stale
+		// in the table.
+		List<Entry> entries = new ArrayList<>(viewRoot.children().size() + currentFiles.size());
+		for (DirectoryNode c : viewRoot.children()) {
+			if (c.isFileSector())
+				continue;
+			entries.add(Entry.forDir(c));
+		}
+		entries.addAll(currentFiles);
+
+		// Folders first (sorted by size desc with Hidden pinned last), then files
+		// (sorted by size desc). Snapshot sizes so the comparator stays consistent
+		// under the parallel scanner's concurrent writers — currentSize() reads
+		// totalBytes() on directory entries, which can drift mid-sort.
+		IdentityHashMap<Entry, Long> entrySizes = new IdentityHashMap<>(entries.size());
+		for (Entry e : entries)
+			entrySizes.put(e, e.currentSize());
+		entries.sort((a, b) -> {
+			int byKind = Boolean.compare(b.isDirectory(), a.isDirectory());
+			if (byKind != 0)
+				return byKind;
+			boolean aHidden = (a.dirNode() == hiddenNode);
+			boolean bHidden = (b.dirNode() == hiddenNode);
+			if (aHidden != bHidden)
+				return aHidden ? 1 : -1;
+			return Long.compare(entrySizes.get(b), entrySizes.get(a));
+		});
+
+		if (viewRoot != displayedTableRoot) {
+			// File names only identify rows within one directory. Navigation must also
+			// replace identical-looking lists, whose file sizes may differ.
+			tableItems.setAll(entries);
+			clearSelection();
+			displayedTableRoot = viewRoot;
+		} else if (!sameOrder(tableItems, entries)) {
+			replaceTableItems(entries);
+		} else {
+			// Same items in same positions; force a cell repaint so live size and state
+			// changes (e.g. SCANNING → DONE between live ticks) become visible. The
+			// `scanning` guard that used to be here missed the last-frame race in the
+			// parallel scanner: a node finishing between the liveTicker stopping and
+			// onComplete running would otherwise stay rendered as "<scanning>" forever.
+			table.refresh();
+		}
+	}
+
+	/**
+	 * Replaces the table's rows via {@link TableSelectionKeeper} so a Shift-range or Ctrl-toggled multi-selection (plus
+	 * focus and anchor) survives the live ticker re-sorting entries by size mid-scan. Rows are matched by identity —
+	 * the {@link DirectoryNode} for folders, the name for files — not by {@link Entry#equals}, because a file entry
+	 * carries its size in the record.
+	 */
+	private void replaceTableItems(List<Entry> entries) {
+		TableSelectionKeeper.replaceAll(table, tableItems, entries, ContentsTablePane::rowKey);
+	}
+
+	private void copyHeaderPath() {
+		if (currentHeaderPath == null)
+			return;
+		PathActions.copyPathToClipboard(currentHeaderPath);
+		Timeline flash = new Timeline(new KeyFrame(Duration.ZERO, new KeyValue(headerFlash.opacityProperty(), 0.0)),
+				new KeyFrame(Duration.millis(90), new KeyValue(headerFlash.opacityProperty(), 0.45)),
+				new KeyFrame(Duration.millis(550), new KeyValue(headerFlash.opacityProperty(), 0.0)));
+		flash.play();
+	}
+
+	/** Navigates into the folder behind a table row; a no-op for file rows and synthetic rows without a node. */
+	private void drillInto(Entry entry) {
+		if (entry != null && entry.isDirectory() && entry.dirNode() != null)
+			callbacks.drillInto(entry.dirNode());
+	}
+
+	private void configureTable(List<Runnable> styleRefreshers, PathContextMenu pathContextMenu) {
+		table.setItems(tableItems);
+		table.setPlaceholder(new Label(""));
+		// Keyboard counterpart of the double-click: Enter drills into the lead selected folder.
+		// Only fires while the table itself has focus; the view-level dispatch never sees Enter.
+		table.addEventHandler(KeyEvent.KEY_PRESSED, e -> {
+			if (e.getCode() != KeyCode.ENTER || e.isShortcutDown() || e.isAltDown())
+				return;
+			Entry lead = table.getSelectionModel().getSelectedItem();
+			if (lead != null && lead.isDirectory()) {
+				callbacks.emitUserAction("Enter", "drill-in");
+				drillInto(lead);
+				e.consume();
+			}
+		});
+		styleRefreshers.add(() -> table.setStyle(
+				"-fx-background-color: " + css(scheme.get().background()) + ";"
+						+ "-fx-control-inner-background: " + css(scheme.get().background()) + ";"
+						+ "-fx-text-fill: " + css(scheme.get().textPrimary()) + ";"
+						+ "-fx-table-cell-border-color: transparent;"));
+
+		TableColumn<Entry, String> nameCol = new TableColumn<>("Name");
+		nameCol.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().name()));
+		nameCol.setPrefWidth(200);
+		nameCol.setCellFactory(col -> new TableCell<>() {
+			private final Rectangle swatch = new Rectangle(9, 9);
+
+			{
+				swatch.setArcWidth(3);
+				swatch.setArcHeight(3);
+			}
+
+			@Override
+			protected void updateItem(String item, boolean empty) {
+				super.updateItem(item, empty);
+				if (empty || item == null) {
+					setText(null);
+					setGraphic(null);
+					setStyle(CELL_TRANSPARENT_BG);
+					return;
+				}
+				Entry e = (getTableRow() == null) ? null : getTableRow().getItem();
+				DirectoryNode node = (e != null && e.isDirectory()) ? e.dirNode() : null;
+				if (node != null && node.isFileSector()) {
+					// Large file or "Smaller files" aggregate — grey swatch (matches the
+					// sunburst sector) and italic muted text so users know it isn't a
+					// drillable folder.
+					swatch.setFill(callbacks.nodeColor(node));
+					setGraphic(swatch);
+					setText(item);
+					setStyle(CELL_TRANSPARENT_BG + "-fx-font-style: italic; -fx-text-fill: "
+							+ css(scheme.get().textMuted()) + ";");
+				} else if (node != null && node.path() == null) {
+					// Synthetic Hidden node — keep the color swatch so the row maps visually
+					// to its sunburst sector, but render the text italic muted to signal it
+					// isn't a real on-disk folder.
+					swatch.setFill(callbacks.nodeColor(node));
+					setGraphic(swatch);
+					setText(item);
+					setStyle(CELL_TRANSPARENT_BG + "-fx-font-style: italic; -fx-text-fill: "
+							+ css(scheme.get().textMuted()) + ";");
+				} else if (node != null) {
+					swatch.setFill(callbacks.nodeColor(node));
+					setGraphic(swatch);
+					switch (node.state()) {
+					case QUEUED -> {
+						setText(item + "  <queued>");
+						setStyle(CELL_TRANSPARENT_BG + "-fx-font-weight: bold; -fx-text-fill: "
+								+ css(scheme.get().textMuted().darker()) + ";");
+					}
+					case SCANNING -> {
+						setText(item + "  <scanning>");
+						setStyle(CELL_TRANSPARENT_BG + "-fx-font-weight: bold; -fx-opacity: 0.75;");
+					}
+					default -> {
+						setText(item);
+						setStyle(CELL_TRANSPARENT_BG + "-fx-font-weight: bold;");
+					}
+					}
+				} else {
+					setGraphic(null);
+					setText(item);
+					setStyle(CELL_TRANSPARENT_BG);
+				}
+			}
+		});
+
+		TableColumn<Entry, String> sizeCol = new TableColumn<>("Size");
+		sizeCol.setCellValueFactory(d -> new SimpleStringProperty(SizeFormat.format(d.getValue().currentSize())));
+		sizeCol.setPrefWidth(80);
+		sizeCol.setStyle("-fx-alignment: CENTER-RIGHT;");
+		sizeCol.setCellFactory(col -> new TableCell<>() {
+			@Override
+			protected void updateItem(String item, boolean empty) {
+				super.updateItem(item, empty);
+				if (empty || item == null) {
+					setText(null);
+					setStyle(CELL_TRANSPARENT_BG);
+				} else {
+					setText(item);
+					setStyle(CELL_TRANSPARENT_BG
+							+ "-fx-font-family: 'Consolas', 'Menlo', monospace; -fx-alignment: CENTER-RIGHT;");
+				}
+			}
+		});
+
+		table.getColumns().setAll(List.of(nameCol, sizeCol));
+		table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_SUBSEQUENT_COLUMNS);
+
+		// Row factory: alternates row tint (so populated rows match the empty alternation
+		// below them), highlights the selected row, gives directories a stronger tint so
+		// they read as a section, and drills into a directory when its row is clicked.
+		table.setRowFactory(tv -> new TableRow<>() {
+			{
+				selectedProperty().addListener((o, a, b) -> applyRowStyle());
+				hoverProperty().addListener((o, a, b) -> applyRowStyle());
+				setOnMouseClicked(e -> {
+					// A single click only selects — folders included — so a Shift-range can start on
+					// any row and Ctrl (Cmd on macOS) can toggle it. Drilling into a folder from the
+					// table is a double-click (or Enter on the selected row); the sunburst keeps its
+					// single-click drill. A click with a selection modifier is never a navigation:
+					// the cell behaviour has already updated the selection model by the time this
+					// fires, so we stay out of the way. Plain Ctrl is checked explicitly as well
+					// because on macOS Ctrl+click is the context-menu gesture.
+					if (isSelectionModifierDown(e))
+						return;
+					if (e.getButton() == MouseButton.PRIMARY && e.getClickCount() == 2 && !isEmpty()) {
+						drillInto(getItem());
+					}
+				});
+				// Right-click should act on the row under the cursor, not the prior selection. If
+				// that row isn't already selected, snap selection to it before the menu shows so the
+				// highlight matches what the menu will operate on. Already-selected (incl. multi-
+				// select) rows are left alone, matching common file-manager behaviour.
+				addEventFilter(ContextMenuEvent.CONTEXT_MENU_REQUESTED, e -> {
+					if (!isEmpty() && !isSelected())
+						getTableView().getSelectionModel().clearAndSelect(getIndex());
+				});
+				// When the clicked row is one of several selected rows, the menu acts on the
+				// whole selection (Copy Paths / Stage for Removal) like a file manager would.
+				pathContextMenu.install(this, e -> {
+					Entry item = getItem();
+					ObservableList<Entry> sel = getTableView().getSelectionModel().getSelectedItems();
+					if (item != null && sel.size() > 1 && sel.contains(item))
+						return callbacks.selectionTarget(sel);
+					return callbacks.entryTarget(item);
+				});
+			}
+
+			@Override
+			protected void updateItem(Entry item, boolean empty) {
+				super.updateItem(item, empty);
+				applyRowStyle();
+			}
+
+			@Override
+			public void updateIndex(int i) {
+				super.updateIndex(i);
+				applyRowStyle();
+			}
+
+			private void applyRowStyle() {
+				ColorScheme s = scheme.get();
+				int idx = getIndex();
+				boolean odd = (idx & 1) == 1;
+				Entry item = getItem();
+				String bg;
+				if (isSelected()) {
+					bg = css(s.accent().deriveColor(0, 1.0, 1.0, 0.55));
+				} else if (isHover() && item != null) {
+					// Hover lands between selection and alternation in visual weight, so
+					// the user can see exactly which row a click would target without it
+					// being mistaken for a selected row. scheme.rowHover() carries a translucent
+					// white in dark mode / translucent black in light mode, so the tint reads
+					// correctly against either background.
+					bg = css(s.rowHover());
+				} else if (item != null && item.isDirectory()) {
+					bg = css(odd ? s.rowAltStrong() : s.rowAltWeak());
+				} else {
+					bg = odd ? css(s.rowAltWeak()) : "transparent";
+				}
+				setStyle("-fx-background-color: " + bg + ";");
+			}
+		});
+	}
+
+	/** Identity of a row for matching across refreshes: the node for a folder, the name for a file. */
+	private static Object rowKey(Entry e) {
+		return e.isDirectory() ? e.dirNode() : e.name();
+	}
+
+	/**
+	 * True when the mouse event carries a multi-selection modifier: Shift (range), the platform shortcut key (Ctrl on
+	 * Windows / Linux, Cmd on macOS — toggle), or Ctrl on macOS, where Ctrl+click is the context-menu gesture.
+	 */
+	private static boolean isSelectionModifierDown(MouseEvent e) {
+		return e.isShiftDown() || e.isShortcutDown() || e.isControlDown() || e.isMetaDown();
+	}
+
+	private static boolean sameOrder(List<Entry> a, List<Entry> b) {
+		if (a.size() != b.size())
+			return false;
+		for (int i = 0; i < a.size(); i++) {
+			Entry ea = a.get(i), eb = b.get(i);
+			if (ea.isDirectory() != eb.isDirectory())
+				return false;
+			if (ea.isDirectory()) {
+				if (ea.dirNode() != eb.dirNode())
+					return false;
+			} else {
+				if (!ea.name().equals(eb.name()))
+					return false;
+			}
+		}
+		return true;
+	}
+}

@@ -38,8 +38,6 @@ import javafx.beans.property.SimpleDoubleProperty;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.*;
-import javafx.scene.image.Image;
-import javafx.scene.image.ImageView;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.*;
@@ -53,6 +51,8 @@ import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.scan.ScanStrategy;
 import se.hirt.diskspace.scan.Scanner;
 import se.hirt.diskspace.settings.Settings;
+import se.hirt.diskspace.ui.OverlayCards.HelpRow;
+import se.hirt.diskspace.ui.OverlayCards.HelpSection;
 import se.hirt.diskspace.ui.theme.ColorScheme;
 import se.hirt.diskspace.ui.theme.Theme;
 
@@ -838,170 +838,37 @@ public final class PickerView {
 	}
 
 	private StackPane buildHelpOverlay() {
-		GridPane grid = new GridPane();
-		grid.setHgap(20);
-		grid.setVgap(8);
-
-		int row = 0;
-		addHelpRow(grid, row++, "Esc", "Show / hide this help");
-		addHelpRow(grid, row++, "U", "Toggle size units (GB / GiB)");
-		addHelpRow(grid, row++, "S", "Cycle scan strategy (Auto / Bulk / MFT / Parallel / Sequential)");
-		addHelpRow(grid, row++, "H", "Show / hide unavailable disks");
-		addHelpRow(grid, row++, "T", "Toggle theme (dark / light)");
-		addHelpRow(grid, row++, "A", "Show About");
-		addHelpRow(grid, row++, "L", "Show license");
-		addHelpRow(grid, row++, "Q", "Quit DiskSpace");
-
-		Label sub = new Label("After picking a disk");
-		styleRefreshers.add(() -> sub.setStyle("-fx-text-fill: " + toCss(
-				this.scheme.textMuted()) + ";" + "-fx-font-size: 12px; -fx-font-weight: 600;" + "-fx-padding: 12 0 2 0;"));
-		grid.add(sub, 0, row++, 2, 1);
-
-		addHelpRow(grid, row++, "←  ↑", "Go up one level");
-		addHelpRow(grid, row++, "→  ↓", "Go forward (replay an up step)");
-		addHelpRow(grid, row++, "E  F", "Open in system file explorer");
-		addHelpRow(grid, row++, "Del", "Stage / unstage selection for deletion");
-		addHelpRow(grid, row++, "R", "Re-scan the current disk");
-		addHelpRow(grid, row++, "V", "Toggle visualization (sunburst / heatmap)");
-		addHelpRow(grid, row++, "C", "Cycle coloring mode");
-		addHelpRow(grid, row++, "H", "Hide / show free space");
-
-		Label title = new Label("Keyboard Shortcuts");
-		styleRefreshers.add(() -> title.setStyle("-fx-text-fill: " + toCss(
-				this.scheme.textPrimary()) + ";" + "-fx-font-size: 18px; -fx-font-weight: 600;" + "-fx-padding: 0 0 14 0;"));
-
-		Label hint = new Label("Press Esc to close");
-		styleRefreshers.add(() -> hint.setStyle("-fx-text-fill: " + toCss(
-				this.scheme.textMuted()) + ";" + "-fx-font-size: 11px; -fx-padding: 14 0 0 0;"));
-
-		VBox card = new VBox(title, grid, hint);
-		card.setAlignment(Pos.TOP_LEFT);
-		card.setPadding(new Insets(24, 28, 20, 28));
-		card.setMaxWidth(460);
-		card.setMaxHeight(Region.USE_PREF_SIZE);
-		styleRefreshers.add(() -> card.setStyle("-fx-background-color: " + toCss(
-				this.scheme.surface()) + ";" + "-fx-background-radius: 12;" + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.45), 24, 0.25, 0, 4);"));
-
-		StackPane overlay = new StackPane(card);
-		styleRefreshers.add(() -> overlay.setStyle("-fx-background-color: " + toCss(this.scheme.overlayScrim()) + ";"));
-		// Backdrop click dismisses; card clicks report the card (or a descendant) as target,
-		// so this check naturally ignores them.
-		overlay.setOnMouseClicked(e -> {
-			if (e.getTarget() == overlay)
-				toggleHelp();
-		});
-		return overlay;
+		return OverlayCards.buildHelpOverlay(
+				() -> this.scheme,
+				styleRefreshers,
+				List.of(
+						HelpSection.top(List.of(
+								new HelpRow("Esc", "Show / hide this help"),
+								new HelpRow("U", "Toggle size units (GB / GiB)"),
+								new HelpRow("S", "Cycle scan strategy (Auto / Bulk / MFT / Parallel / Sequential)"),
+								new HelpRow("H", "Show / hide unavailable disks"),
+								new HelpRow("T", "Toggle theme (dark / light)"),
+								new HelpRow("A", "Show About"),
+								new HelpRow("L", "Show license"),
+								new HelpRow("Q", "Quit DiskSpace"))),
+						HelpSection.titled("After picking a disk", List.of(
+								new HelpRow("←  ↑", "Go up one level"),
+								new HelpRow("→  ↓", "Go forward (replay an up step)"),
+								new HelpRow("E  F", "Open in system file explorer"),
+								new HelpRow("Del", "Stage / unstage selection for deletion"),
+								new HelpRow("R", "Re-scan the current disk"),
+								new HelpRow("V", "Toggle visualization (sunburst / heatmap)"),
+								new HelpRow("C", "Cycle coloring mode"),
+								new HelpRow("H", "Hide / show free space")))),
+				this::toggleHelp);
 	}
 
 	private StackPane buildAboutOverlay() {
-		ImageView icon = new ImageView();
-		var iconUrl = se.hirt.diskspace.App.class.getResource("/se/hirt/diskspace/icon-128.png");
-		if (iconUrl != null) {
-			icon.setImage(new Image(iconUrl.toExternalForm()));
-			icon.setFitWidth(96);
-			icon.setFitHeight(96);
-			icon.setPreserveRatio(true);
-			icon.setSmooth(true);
-		}
-
-		Label appName = new Label(se.hirt.diskspace.AppInfo.NAME + "  " + se.hirt.diskspace.AppInfo.version());
-		styleRefreshers.add(() -> appName.setStyle("-fx-text-fill: " + toCss(
-				this.scheme.textPrimary()) + ";" + "-fx-font-size: 22px; -fx-font-weight: 600;"));
-
-		Label tagline = new Label(se.hirt.diskspace.AppInfo.TAGLINE);
-		styleRefreshers.add(() -> tagline.setStyle("-fx-text-fill: " + toCss(
-				this.scheme.textMuted()) + ";" + "-fx-font-size: 12px; -fx-padding: 2 0 0 0;"));
-
-		VBox header = new VBox(2, appName, tagline);
-		header.setAlignment(Pos.CENTER_LEFT);
-
-		HBox topRow = new HBox(18, icon, header);
-		topRow.setAlignment(Pos.CENTER_LEFT);
-
-		Label copyright = new Label(se.hirt.diskspace.AppInfo.COPYRIGHT);
-		styleRefreshers.add(() -> copyright.setStyle("-fx-text-fill: " + toCss(
-				this.scheme.textPrimary()) + ";" + "-fx-font-size: 12px; -fx-padding: 20 0 0 0;"));
-
-		Hyperlink github = new Hyperlink(se.hirt.diskspace.AppInfo.GITHUB_URL);
-		github.setOnAction(e -> {
-			var hs = se.hirt.diskspace.App.hostServices();
-			if (hs != null)
-				hs.showDocument(se.hirt.diskspace.AppInfo.GITHUB_URL);
-		});
-		styleRefreshers.add(() -> github.setStyle("-fx-text-fill: " + toCss(
-				this.scheme.accent()) + ";" + "-fx-font-size: 12px; -fx-padding: 2 0 0 -4;" + "-fx-border-color: transparent; -fx-underline: true;"));
-
-		Label runtime = new Label(se.hirt.diskspace.AppInfo.runtimeDescription());
-		styleRefreshers.add(() -> runtime.setStyle("-fx-text-fill: " + toCss(
-				this.scheme.textMuted()) + ";" + "-fx-font-size: 11px; -fx-padding: 14 0 0 0;"));
-
-		Label hint = new Label("Press L for license  ·  Esc to close");
-		styleRefreshers.add(() -> hint.setStyle("-fx-text-fill: " + toCss(
-				this.scheme.textMuted()) + ";" + "-fx-font-size: 11px; -fx-padding: 18 0 0 0;"));
-
-		VBox card = new VBox(topRow, copyright, github, runtime, hint);
-		card.setAlignment(Pos.TOP_LEFT);
-		card.setPadding(new Insets(24, 28, 20, 28));
-		card.setMaxWidth(500);
-		card.setMaxHeight(Region.USE_PREF_SIZE);
-		styleRefreshers.add(() -> card.setStyle("-fx-background-color: " + toCss(
-				this.scheme.surface()) + ";" + "-fx-background-radius: 12;" + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.45), 24, 0.25, 0, 4);"));
-
-		StackPane overlay = new StackPane(card);
-		styleRefreshers.add(() -> overlay.setStyle("-fx-background-color: " + toCss(this.scheme.overlayScrim()) + ";"));
-		overlay.setOnMouseClicked(e -> {
-			if (e.getTarget() == overlay)
-				toggleAbout();
-		});
-		return overlay;
+		return OverlayCards.buildAboutOverlay(() -> this.scheme, styleRefreshers, this::toggleAbout);
 	}
 
 	private StackPane buildLicenseOverlay() {
-		Label title = new Label("License");
-		styleRefreshers.add(() -> title.setStyle("-fx-text-fill: " + toCss(
-				this.scheme.textPrimary()) + ";" + "-fx-font-size: 18px; -fx-font-weight: 600; -fx-padding: 0 0 14 0;"));
-
-		Label body = new Label(se.hirt.diskspace.AppInfo.licenseText());
-		body.setWrapText(false);
-		styleRefreshers.add(() -> body.setStyle("-fx-text-fill: " + toCss(
-				this.scheme.textPrimary()) + ";" + "-fx-font-family: 'Consolas', 'Menlo', 'DejaVu Sans Mono', monospace;" + "-fx-font-size: 11px;"));
-
-		ScrollPane scroll = new ScrollPane(body);
-		scroll.setFitToWidth(true);
-		scroll.setPrefViewportHeight(360);
-		scroll.setStyle("-fx-background-color: transparent; -fx-background: transparent;");
-
-		Label hint = new Label("Press Esc to close");
-		styleRefreshers.add(() -> hint.setStyle("-fx-text-fill: " + toCss(
-				this.scheme.textMuted()) + ";" + "-fx-font-size: 11px; -fx-padding: 14 0 0 0;"));
-
-		VBox card = new VBox(title, scroll, hint);
-		card.setAlignment(Pos.TOP_LEFT);
-		card.setPadding(new Insets(24, 28, 20, 28));
-		card.setMaxWidth(640);
-		card.setMaxHeight(Region.USE_PREF_SIZE);
-		styleRefreshers.add(() -> card.setStyle("-fx-background-color: " + toCss(
-				this.scheme.surface()) + ";" + "-fx-background-radius: 12;" + "-fx-effect: dropshadow(gaussian, rgba(0,0,0,0.45), 24, 0.25, 0, 4);"));
-
-		StackPane overlay = new StackPane(card);
-		styleRefreshers.add(() -> overlay.setStyle("-fx-background-color: " + toCss(this.scheme.overlayScrim()) + ";"));
-		overlay.setOnMouseClicked(e -> {
-			if (e.getTarget() == overlay)
-				toggleLicense();
-		});
-		return overlay;
-	}
-
-	private void addHelpRow(GridPane grid, int row, String key, String desc) {
-		Label k = new Label(key);
-		styleRefreshers.add(() -> k.setStyle("-fx-text-fill: " + toCss(
-				this.scheme.accent()) + ";" + "-fx-font-family: 'Consolas', 'Menlo', 'DejaVu Sans Mono', monospace;" + "-fx-font-size: 13px; -fx-font-weight: 600;"));
-		k.setMinWidth(64);
-		Label d = new Label(desc);
-		styleRefreshers.add(
-				() -> d.setStyle("-fx-text-fill: " + toCss(this.scheme.textPrimary()) + ";" + "-fx-font-size: 13px;"));
-		grid.add(k, 0, row);
-		grid.add(d, 1, row);
+		return OverlayCards.buildLicenseOverlay(() -> this.scheme, styleRefreshers, this::toggleLicense);
 	}
 
 	/** Sets the storage-type tag's text and toggles its visibility — {@link StorageProfile#UNKNOWN} hides it entirely. */

@@ -43,12 +43,12 @@ import se.hirt.diskspace.model.StorageProfile;
 import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.platform.Capabilities;
 import se.hirt.diskspace.scan.Scanner;
+import se.hirt.diskspace.ui.DeleteWorker.DeleteResult;
+import se.hirt.diskspace.ui.DeleteWorker.StagedItem;
+import se.hirt.diskspace.ui.DirectoryFileLoader.Entry;
 import se.hirt.diskspace.ui.theme.ColorScheme;
 
 import java.io.IOException;
-import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -86,11 +86,11 @@ class DiskViewTrashTest {
 
 		onFxThread(() -> {
 			try (Fixture f = new Fixture(tempDir, recycleBin)) {
-				Button btn = (Button) getField(f.view, "deleteStagedButton");
+				Button btn = f.view.stagingTray().deleteButton();
 				assertEquals("Move to Recycle Bin…", btn.getText());
 			}
 			try (Fixture f = new Fixture(tempDir, Capabilities.Trash.NOOP)) {
-				Button btn = (Button) getField(f.view, "deleteStagedButton");
+				Button btn = f.view.stagingTray().deleteButton();
 				assertEquals("Delete…", btn.getText());
 			}
 			return null;
@@ -122,17 +122,15 @@ class DiskViewTrashTest {
 			try (Fixture f = new Fixture(scanDir, fakeTrash)) {
 				f.root.addFile(100);
 				f.root.addFile(250);
-				invoke(f.view, "refreshTable");
+				f.view.refreshTable();
 
 				f.select("old.bin");
-				invoke(f.view, "handleDeleteKey");
-				List<?> staged = (List<?>) getField(f.view, "stagedItems");
+				f.view.handleDeleteKey();
+				List<StagedItem> staged = f.view.stagingTray().items();
 				assertEquals(1, staged.size());
 
-				Object result = invoke(f.view, "doDeleteWork",
-						new Class<?>[] {List.class, boolean.class}, new ArrayList<>(staged), true);
-				invoke(f.view, "onDeleteComplete",
-						new Class<?>[] {result.getClass(), boolean.class}, result, true);
+				DeleteResult result = f.view.stagingTray().executeBatch(new ArrayList<>(staged), true);
+				f.view.stagingTray().onDeleteComplete(result, true);
 
 				assertEquals(List.of(trashFile), trashedPaths);
 				assertFalse(Files.exists(trashFile));
@@ -168,17 +166,15 @@ class DiskViewTrashTest {
 			try (Fixture f = new Fixture(scanDir, fakeTrash)) {
 				DirectoryNode cacheNode = f.root.addChild("cache", subDir);
 				cacheNode.addFile(400);
-				invoke(f.view, "refreshTable");
+				f.view.refreshTable();
 
 				f.select("cache");
-				invoke(f.view, "handleDeleteKey");
-				List<?> staged = (List<?>) getField(f.view, "stagedItems");
+				f.view.handleDeleteKey();
+				List<StagedItem> staged = f.view.stagingTray().items();
 				assertEquals(1, staged.size());
 
-				Object result = invoke(f.view, "doDeleteWork",
-						new Class<?>[] {List.class, boolean.class}, new ArrayList<>(staged), false);
-				invoke(f.view, "onDeleteComplete",
-						new Class<?>[] {result.getClass(), boolean.class}, result, false);
+				DeleteResult result = f.view.stagingTray().executeBatch(new ArrayList<>(staged), false);
+				f.view.stagingTray().onDeleteComplete(result, false);
 
 				assertTrue(trashedPaths.isEmpty(), "Permanent delete must bypass Capabilities.Trash");
 				assertFalse(Files.exists(subDir));
@@ -215,22 +211,20 @@ class DiskViewTrashTest {
 			try (Fixture f = new Fixture(scanDir, flakyTrash)) {
 				f.root.addFile(120);
 				f.root.addFile(300);
-				invoke(f.view, "refreshTable");
+				f.view.refreshTable();
 
 				f.select("ok.bin", "locked.bin");
-				invoke(f.view, "handleDeleteKey");
-				List<?> staged = (List<?>) getField(f.view, "stagedItems");
+				f.view.handleDeleteKey();
+				List<StagedItem> staged = f.view.stagingTray().items();
 				assertEquals(2, staged.size());
 
-				Object result = invoke(f.view, "doDeleteWork",
-						new Class<?>[] {List.class, boolean.class}, new ArrayList<>(staged), true);
-				assertEquals(1, ((List<?>) invoke(result, "deleted")).size());
-				assertEquals(1, ((List<?>) invoke(result, "failures")).size());
+				DeleteResult result = f.view.stagingTray().executeBatch(new ArrayList<>(staged), true);
+				assertEquals(1, result.deleted().size());
+				assertEquals(1, result.failures().size());
 
 				// Apply tree + staging updates without opening the modal failure Alert in headless tests:
-				invoke(f.view, "updateAfterDelete",
-						new Class<?>[] {List.class}, invoke(result, "deleted"));
-				staged.removeAll((List<?>) invoke(result, "deleted"));
+				f.view.updateAfterDelete(result.deleted());
+				staged.removeAll(result.deleted());
 
 				assertFalse(Files.exists(okFile));
 				assertTrue(Files.exists(lockedFile));
@@ -252,14 +246,15 @@ class DiskViewTrashTest {
 
 		onFxThread(() -> {
 			try (Fixture f = new Fixture(tempDir, fakeTrash)) {
-				Button btn = (Button) getField(f.view, "deleteStagedButton");
+				StagingTray tray = f.view.stagingTray();
+				Button btn = tray.deleteButton();
 
 				// 1. Shift + primary mouse press sets shiftHeldOnDeletePress = true:
 				Event.fireEvent(btn, new MouseEvent(MouseEvent.MOUSE_PRESSED, 4, 4, 4, 4,
 						MouseButton.PRIMARY, 1,
 						true, false, false, false,
 						true, false, false, true, false, false, null));
-				assertEquals(Boolean.TRUE, getField(f.view, "shiftHeldOnDeletePress"));
+				assertTrue(tray.shiftHeldOnDeletePress());
 
 				// 2. Drag outside / disarm button and release mouse: click is cancelled, cached Shift must clear:
 				btn.disarm();
@@ -267,14 +262,14 @@ class DiskViewTrashTest {
 						MouseButton.PRIMARY, 1,
 						true, false, false, false,
 						false, false, false, true, false, false, null));
-				assertEquals(Boolean.FALSE, getField(f.view, "shiftHeldOnDeletePress"),
+				assertFalse(tray.shiftHeldOnDeletePress(),
 						"Cancelled Shift-press must clear shiftHeldOnDeletePress on release");
 
 				// 3. Even if Shift state had somehow remained set, pressing Space without Shift clears it before fire:
-				setField(f.view, "shiftHeldOnDeletePress", true);
+				tray.setShiftHeldOnDeletePress(true);
 				Event.fireEvent(btn, new KeyEvent(KeyEvent.KEY_PRESSED, " ", " ", KeyCode.SPACE,
 						false, false, false, false));
-				assertEquals(Boolean.FALSE, getField(f.view, "shiftHeldOnDeletePress"),
+				assertFalse(tray.shiftHeldOnDeletePress(),
 						"Keyboard activation must clear cached mouse Shift modifier");
 			}
 			return null;
@@ -284,10 +279,9 @@ class DiskViewTrashTest {
 	private static final class Fixture implements AutoCloseable {
 		final DiskView view;
 		final DirectoryNode root;
-		final TableView<Object> table;
+		final TableView<Entry> table;
 
-		@SuppressWarnings("unchecked")
-		Fixture(Path path, Capabilities.Trash trash) throws Exception {
+		Fixture(Path path, Capabilities.Trash trash) {
 			Volume volume = new Volume("Test", "test", path, 1000, 900, 100, "test", StorageProfile.UNKNOWN);
 			Scanner scanner = new Scanner() {
 				@Override
@@ -300,20 +294,17 @@ class DiskViewTrashTest {
 				}
 			};
 			view = new DiskView(volume, ColorScheme.DARK, scanner, trash);
-			table = (TableView<Object>) getField(view, "table");
+			table = view.contentsPane().table();
 			root = new DirectoryNode(null, "Test", path);
-			setField(view, "scanRoot", root);
-			setField(view, "viewRoot", root);
-			setField(view, "scanning", false);
-			invoke(view, "refreshTable");
+			view.setTestTree(root);
 		}
 
-		void select(String... names) throws Exception {
+		void select(String... names) {
 			table.getSelectionModel().clearSelection();
 			for (String name : names) {
 				int index = -1;
 				for (int i = 0; i < table.getItems().size(); i++) {
-					if (name.equals(invoke(table.getItems().get(i), "name"))) {
+					if (name.equals(table.getItems().get(i).name())) {
 						index = i;
 						break;
 					}
@@ -326,36 +317,6 @@ class DiskViewTrashTest {
 		@Override
 		public void close() {
 			view.shutdown();
-		}
-	}
-
-	private static Object getField(Object target, String name) throws Exception {
-		Field field = target.getClass().getDeclaredField(name);
-		field.setAccessible(true);
-		return field.get(target);
-	}
-
-	private static void setField(Object target, String name, Object value) throws Exception {
-		Field field = target.getClass().getDeclaredField(name);
-		field.setAccessible(true);
-		field.set(target, value);
-	}
-
-	private static Object invoke(Object target, String name) throws Exception {
-		return invoke(target, name, new Class<?>[0]);
-	}
-
-	private static Object invoke(Object target, String name, Class<?>[] parameterTypes, Object... args) throws Exception {
-		Method method = target.getClass().getDeclaredMethod(name, parameterTypes);
-		method.setAccessible(true);
-		try {
-			return method.invoke(target, args);
-		} catch (InvocationTargetException e) {
-			if (e.getCause() instanceof Exception exception)
-				throw exception;
-			if (e.getCause() instanceof Error error)
-				throw error;
-			throw e;
 		}
 	}
 }

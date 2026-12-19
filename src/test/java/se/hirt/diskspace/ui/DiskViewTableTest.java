@@ -37,11 +37,10 @@ import se.hirt.diskspace.model.DirectoryNode;
 import se.hirt.diskspace.model.StorageProfile;
 import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.scan.Scanner;
+import se.hirt.diskspace.ui.DirectoryFileLoader.Entry;
+import se.hirt.diskspace.ui.PathActions.PathTarget;
 import se.hirt.diskspace.ui.theme.ColorScheme;
 
-import java.lang.reflect.Field;
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -80,7 +79,7 @@ class DiskViewTableTest {
 				f.navigate(destination);
 
 				f.assertSelectionCleared();
-				assertEquals(9L, invoke(f.table.getItems().get(0), "currentSize"));
+				assertEquals(9L, f.table.getItems().get(0).currentSize());
 			}
 			return null;
 		});
@@ -102,7 +101,7 @@ class DiskViewTableTest {
 				f.navigate(destination);
 
 				f.assertSelectionCleared();
-				assertEquals(20L, invoke(f.table.getItems().get(0), "currentSize"));
+				assertEquals(20L, f.table.getItems().get(0).currentSize());
 			}
 			return null;
 		});
@@ -118,11 +117,11 @@ class DiskViewTableTest {
 				f.select("removed.txt", "keep.txt");
 				Files.delete(removed);
 				// The delete-completion path invalidates the file cache without navigating.
-				setField(f.view, "lastListedRoot", null);
-				invoke(f.view, "refreshTable");
+				f.view.invalidateListedFiles();
+				f.view.refreshTable();
 
 				assertEquals(1, f.table.getSelectionModel().getSelectedItems().size());
-				assertEquals("keep.txt", invoke(f.table.getSelectionModel().getSelectedItem(), "name"));
+				assertEquals("keep.txt", f.table.getSelectionModel().getSelectedItem().name());
 				assertEquals(0, f.table.getFocusModel().getFocusedIndex());
 				TablePosition<?, ?> anchor = (TablePosition<?, ?>) f.table.getProperties().get(
 						TableSelectionKeeper.FX_ANCHOR_KEY);
@@ -139,15 +138,15 @@ class DiskViewTableTest {
 		onFxThread(() -> {
 			try (Fixture f = new Fixture(tempDir)) {
 				f.select("shared.txt");
-				setField(f.view, "viewRoot", null);
-				invoke(f.view, "refreshTable");
+				f.view.setViewRootForTest(null);
+				f.view.refreshTable();
 				f.assertSelectionCleared();
 				assertEquals(0, f.table.getItems().size());
 
 				Files.write(file, new byte[12]);
 				f.navigate(f.root);
 				f.assertSelectionCleared();
-				assertEquals(12L, invoke(f.table.getItems().get(0), "currentSize"));
+				assertEquals(12L, f.table.getItems().get(0).currentSize());
 			}
 			return null;
 		});
@@ -160,15 +159,15 @@ class DiskViewTableTest {
 		onFxThread(() -> {
 			try (Fixture f = new Fixture(tempDir)) {
 				f.root.addChild("Hidden", null);
-				invoke(f.view, "refreshTable");
+				f.view.refreshTable();
 				f.select("Hidden", "file.txt");
-				Object target = invoke(f.view, "selectionTarget", new Class<?>[] {List.class},
+				PathTarget target = f.view.selectionTarget(
 						List.copyOf(f.table.getSelectionModel().getSelectedItems()));
 
-				assertEquals("2 items selected", invoke(target, "selectionLabel"));
-				assertEquals(List.of(file), invoke(target, "allPaths"));
-				((Runnable) invoke(target, "stageAction")).run();
-				assertEquals(1, ((List<?>) getField(f.view, "stagedItems")).size());
+				assertEquals("2 items selected", target.selectionLabel());
+				assertEquals(List.of(file), target.allPaths());
+				target.stageAction().run();
+				assertEquals(1, f.view.stagingTray().items().size());
 			}
 			return null;
 		});
@@ -177,10 +176,9 @@ class DiskViewTableTest {
 	private static final class Fixture implements AutoCloseable {
 		final DiskView view;
 		final DirectoryNode root;
-		final TableView<Object> table;
+		final TableView<Entry> table;
 
-		@SuppressWarnings("unchecked")
-		Fixture(Path path) throws Exception {
+		Fixture(Path path) {
 			Volume volume = new Volume("Test", "test", path, 1000, 900, 100, "test", StorageProfile.UNKNOWN);
 			Scanner scanner = new Scanner() {
 				@Override
@@ -193,24 +191,21 @@ class DiskViewTableTest {
 				}
 			};
 			view = new DiskView(volume, ColorScheme.DARK, scanner);
-			table = (TableView<Object>) getField(view, "table");
+			table = view.contentsPane().table();
 			root = new DirectoryNode(null, "Test", path);
-			setField(view, "scanRoot", root);
-			setField(view, "viewRoot", root);
-			setField(view, "scanning", false);
-			invoke(view, "refreshTable");
+			view.setTestTree(root);
 		}
 
-		void navigate(DirectoryNode destination) throws Exception {
-			invoke(view, "select", new Class<?>[] {DirectoryNode.class}, destination);
+		void navigate(DirectoryNode destination) {
+			view.navigateTo(destination);
 		}
 
-		void select(String... names) throws Exception {
+		void select(String... names) {
 			table.getSelectionModel().clearSelection();
 			for (String name : names) {
 				int index = -1;
 				for (int i = 0; i < table.getItems().size(); i++) {
-					if (name.equals(invoke(table.getItems().get(i), "name"))) {
+					if (name.equals(table.getItems().get(i).name())) {
 						index = i;
 						break;
 					}
@@ -234,36 +229,6 @@ class DiskViewTableTest {
 		@Override
 		public void close() {
 			view.shutdown();
-		}
-	}
-
-	private static Object getField(Object target, String name) throws Exception {
-		Field field = target.getClass().getDeclaredField(name);
-		field.setAccessible(true);
-		return field.get(target);
-	}
-
-	private static void setField(Object target, String name, Object value) throws Exception {
-		Field field = target.getClass().getDeclaredField(name);
-		field.setAccessible(true);
-		field.set(target, value);
-	}
-
-	private static Object invoke(Object target, String name) throws Exception {
-		return invoke(target, name, new Class<?>[0]);
-	}
-
-	private static Object invoke(Object target, String name, Class<?>[] parameterTypes, Object... args) throws Exception {
-		Method method = target.getClass().getDeclaredMethod(name, parameterTypes);
-		method.setAccessible(true);
-		try {
-			return method.invoke(target, args);
-		} catch (InvocationTargetException e) {
-			if (e.getCause() instanceof Exception exception)
-				throw exception;
-			if (e.getCause() instanceof Error error)
-				throw error;
-			throw e;
 		}
 	}
 }
