@@ -30,9 +30,12 @@ package se.hirt.diskspace.model;
 
 import java.io.IOException;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 
 public record Volume(String displayName, String deviceName, Path root, long totalBytes, long usableBytes,
                      long usedBytes, String fsType, StorageProfile storageProfile, boolean volumeRoot) {
@@ -205,19 +208,34 @@ public record Volume(String displayName, String deviceName, Path root, long tota
 	}
 
 	/**
-	 * Builds a volume for an arbitrary folder the user picked ("Choose folder…"), sized by the filesystem it lives on
-	 * and classified like a picker disk. Never throws: an unreadable folder gives a zero-sized volume.
+	 * Builds a {@link Volume} for a user-selected directory ("Choose folder…", CLI path, or drag-and-drop), sized by
+	 * the filesystem it lives on and classified like a picker disk.
+	 * <p>True filesystem roots ({@code resolved.getParent() == null}) and directories with positive mount-point
+	 * evidence resolve with {@code volumeRoot = true} and full volume display naming; ordinary subfolders (as well as
+	 * directory symlinks, Windows subfolder junctions, and Linux subdirectory bind mounts) resolve with
+	 * {@code volumeRoot = false}, {@code displayName = resolved.getFileName().toString()}, and
+	 * {@code deviceName = store.name()} (preserving native storage-probe device lookups such as {@code MacStorageProbe}
+	 * IOKit BSD device resolution). Never throws for non-null {@code target}: an unreadable path yields a zero-sized
+	 * {@link Volume}.
 	 */
 	public static Volume from(Path target) {
+		Objects.requireNonNull(target, "target");
+		Path resolved = target;
 		try {
-			var store = Files.getFileStore(target);
+			resolved = normalizeTarget(target);
+			FileStore initialStore = Files.getFileStore(resolved);
+			boolean volumeRoot = isPositiveVolumeRoot(resolved, initialStore);
+			Path scanRoot = volumeRoot ? apfsDataVolumeFor(resolved) : resolved;
+			FileStore store = scanRoot.equals(resolved) ? initialStore : Files.getFileStore(scanRoot);
 			String deviceName = store.name();
 			if (deviceName == null || deviceName.isBlank())
-				deviceName = target.toString();
-			String displayName = resolveDisplayName(target, deviceName);
+				deviceName = scanRoot.toString();
+			String displayName = volumeRoot
+					? resolveDisplayName(resolved, deviceName)
+					: subfolderDisplayName(resolved);
 			long total = store.getTotalSpace();
 			long usable = store.getUsableSpace();
-			long used = computeUsedBytes(target, total, usable);
+			long used = volumeRoot ? computeUsedBytes(scanRoot, total, usable) : Math.max(0L, total - usable);
 			// Build with UNKNOWN, then route through enrichWithStorageProfiles so the
 			// native fast path used by enumerate() (Capabilities.STORAGE_PROBE on
 			// native-image builds) classifies us. Without this we'd fall through to
@@ -225,11 +243,130 @@ public record Volume(String displayName, String deviceName, Path root, long tota
 			// diskutil / PowerShell even in native builds. MacStorageProbe in turn
 			// uses the BSD device name straight from FileStore, so this works for
 			// both volume mount points and arbitrary subdirectories.
-			Volume v = new Volume(displayName, deviceName, target, total, usable, used, store.type(),
-					StorageProfile.UNKNOWN);
-			return enrichWithStorageProfiles(java.util.List.of(v)).get(0);
+			Volume v = new Volume(displayName, deviceName, scanRoot, total, usable, used, store.type(),
+					StorageProfile.UNKNOWN, volumeRoot);
+			return enrichWithStorageProfiles(List.of(v)).get(0);
 		} catch (Exception e) {
-			return new Volume(target.toString(), target.toString(), target, 0L, 0L, 0L, "", StorageProfile.UNKNOWN);
+			Path normalizedFallback = safeNormalize(resolved);
+			boolean rootTarget = normalizedFallback.getParent() == null;
+			String fallbackDisplay = rootTarget
+					? normalizedFallback.toString()
+					: subfolderDisplayName(normalizedFallback);
+			return new Volume(fallbackDisplay, normalizedFallback.toString(), normalizedFallback,
+					0L, 0L, 0L, "", StorageProfile.UNKNOWN, rootTarget);
+		}
+	}
+
+	private static Path normalizeTarget(Path target) {
+		Path resolved = target.toAbsolutePath().normalize();
+		// On macOS, /Volumes/<Startup Disk> is a symlink back to "/". Normalizing it to "/" ensures
+		// apfsDataVolumeFor("/") redirects to /System/Volumes/Data instead of double-counting firmlinks.
+		if (MountTable.MAC_VOLUMES.equals(resolved.getParent()) && Files.isSymbolicLink(resolved)) {
+			try {
+				Path linkTarget = MountTable.MAC_VOLUMES.resolve(Files.readSymbolicLink(resolved)).normalize();
+				if (Path.of("/").equals(linkTarget)) {
+					return linkTarget;
+				}
+			} catch (IOException | UnsupportedOperationException ignored) {
+			}
+		}
+		return resolved;
+	}
+
+	private static Path safeNormalize(Path path) {
+		try {
+			return path.toAbsolutePath().normalize();
+		} catch (Exception ignored) {
+			return path;
+		}
+	}
+
+	static String subfolderDisplayName(Path resolved) {
+		Path fileName = resolved.getFileName();
+		if (fileName != null) {
+			String s = fileName.toString();
+			if (!s.isEmpty())
+				return s;
+		}
+		return resolved.toString();
+	}
+
+	/**
+	 * Determines whether an already-normalized absolute {@code resolved} path qualifies for {@code volumeRoot = true}
+	 * using strictly positive mount evidence (never falling back to {@code true} on {@link UnsupportedOperationException}
+	 * or {@link IOException} as {@link #isSeparateMount(Path)} intentionally does for picker filtering):
+	 * <ol>
+	 *   <li>Filesystem roots ({@code resolved.getParent() == null}) always qualify.</li>
+	 *   <li>Non-root targets must be real directories under {@link LinkOption#NOFOLLOW_LINKS} (symbolic links and files
+	 *       never qualify).</li>
+	 *   <li>On Linux, {@link MountTable#classifyVolumeRootMount(Path)} consults {@code /proc/self/mountinfo} so whole
+	 *       filesystems, Btrfs subvolumes, and unsubsumed network shares qualify while plain subfolders and
+	 *       subdirectory bind mounts report {@code false}.</li>
+	 *   <li>On POSIX platforms (macOS, or Linux without readable {@code mountinfo}), {@code unix:dev} must differ from
+	 *       {@code parent}'s {@code unix:dev} without throwing.</li>
+	 *   <li>On Windows (where {@code unix:dev} throws {@link UnsupportedOperationException}), {@code resolved}'s
+	 *       {@link FileStore} must differ from {@code parent}'s {@link FileStore} and {@code resolved.toRealPath()}
+	 *       must remain at a filesystem/mount root rather than resolving through a cross-drive junction into an
+	 *       ordinary subfolder.</li>
+	 * </ol>
+	 */
+	static boolean isPositiveVolumeRoot(Path resolved, FileStore targetStore) {
+		Path parent = resolved.getParent();
+		if (parent == null)
+			return true;
+		BasicFileAttributes attrs;
+		try {
+			attrs = Files.readAttributes(resolved, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+		} catch (IOException | SecurityException e) {
+			return false;
+		}
+		if (!attrs.isDirectory())
+			return false;
+
+		Optional<Boolean> linuxMount = MountTable.classifyVolumeRootMount(resolved);
+		if (linuxMount.isPresent())
+			return linuxMount.get();
+
+		try {
+			Object dev = Files.getAttribute(resolved, "unix:dev", LinkOption.NOFOLLOW_LINKS);
+			Object parentDev = Files.getAttribute(parent, "unix:dev");
+			return dev != null && !dev.equals(parentDev);
+		} catch (UnsupportedOperationException notUnix) {
+			// Windows — check FileStore boundary and canonical real-path mount root below.
+		} catch (IOException | IllegalArgumentException | SecurityException e) {
+			return false;
+		}
+
+		return isWindowsVolumeMountPoint(resolved, parent, targetStore, Files::getFileStore, Path::toRealPath);
+	}
+
+	@FunctionalInterface
+	interface StoreLookup {
+		FileStore storeOf(Path path) throws IOException;
+	}
+
+	@FunctionalInterface
+	interface RealPathLookup {
+		Path realPathOf(Path path) throws IOException;
+	}
+
+	static boolean isWindowsVolumeMountPoint(
+			Path resolved, Path parent, FileStore targetStore,
+			StoreLookup storeLookup, RealPathLookup realPathLookup) {
+		try {
+			FileStore effectiveTarget = targetStore != null ? targetStore : storeLookup.storeOf(resolved);
+			FileStore parentStore = storeLookup.storeOf(parent);
+			if (Objects.equals(effectiveTarget, parentStore))
+				return false;
+			Path real = realPathLookup.realPathOf(resolved);
+			Path realParent = real.getParent();
+			if (realParent == null)
+				return true;
+			if (real.equals(resolved))
+				return true;
+			return !Objects.equals(storeLookup.storeOf(real), storeLookup.storeOf(realParent));
+		} catch (IOException | SecurityException e) {
+			return false;
 		}
 	}
 

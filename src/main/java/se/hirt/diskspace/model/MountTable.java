@@ -36,11 +36,15 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -213,6 +217,94 @@ public final class MountTable {
 
 	private static boolean isLinux() {
 		return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux");
+	}
+
+	/**
+	 * Classifies whether {@code directory} (already verified by the caller to be a non-symlink directory) is the active
+	 * mount point of a whole-volume, Btrfs-subvolume, or unsubsumed network-share mount on Linux according to
+	 * {@code /proc/self/mountinfo}.
+	 * <ul>
+	 *   <li>{@code Optional.of(true)} — {@code directory} is an active mount point whose {@code root} is the top of its
+	 *       filesystem/subvolume tree ({@code m.root().equals(m.treeRoot())}), or a remote network share not subsumed
+	 *       by an enclosing mount on the same device.</li>
+	 *   <li>{@code Optional.of(false)} — {@code directory} is not an active mount point, or is a directory bind mount
+	 *       of a subfolder within a larger filesystem/subvolume (so whole-volume {@code Free}/{@code Other} capacity
+	 *       must not drown the subfolder chart).</li>
+	 *   <li>{@code Optional.empty()} — non-Linux platform, or {@code /proc/self/mountinfo} could not be read/parsed.</li>
+	 * </ul>
+	 */
+	static Optional<Boolean> classifyVolumeRootMount(Path directory) {
+		if (!isLinux() || !Files.isReadable(LINUX_MOUNTINFO))
+			return Optional.empty();
+		try {
+			Path canonical = toRealPathOrNormalized(directory);
+			return classifyVolumeRootMount(canonical.toString(), readLines(LINUX_MOUNTINFO, fileNameCharset()));
+		} catch (IOException | RuntimeException e) {
+			LOG.fine(() -> "classifyVolumeRootMount could not read /proc/self/mountinfo: " + e);
+			return Optional.empty();
+		}
+	}
+
+	static Optional<Boolean> classifyVolumeRootMount(String targetMountPoint, List<String> lines) {
+		if (targetMountPoint == null || targetMountPoint.isEmpty() || lines == null)
+			return Optional.empty();
+		Map<String, MountInfo> activeByMountPoint = new LinkedHashMap<>();
+		for (String line : lines) {
+			MountInfo m = parseLine(line);
+			if (m != null && m.mountPoint().indexOf('\uFFFD') < 0 && m.mountPoint().startsWith("/")) {
+				// Later mounts at the same path shadow earlier overmounted entries.
+				activeByMountPoint.put(normalizeUnixPath(m.mountPoint()), m);
+			}
+		}
+		if (activeByMountPoint.isEmpty())
+			return Optional.empty();
+		String normalized = normalizeUnixPath(targetMountPoint);
+		if ("/".equals(normalized))
+			return Optional.of(Boolean.TRUE);
+		MountInfo m = activeByMountPoint.get(normalized);
+		if (m == null)
+			return Optional.of(Boolean.FALSE);
+		if (isNetworkFs(m.fsType()))
+			return Optional.of(!hasEnclosingMount(m, activeByMountPoint.values()));
+		return Optional.of(m.root().equals(m.treeRoot()));
+	}
+
+	private static Path toRealPathOrNormalized(Path directory) {
+		try {
+			return directory.toRealPath();
+		} catch (IOException | SecurityException e) {
+			return directory.toAbsolutePath().normalize();
+		}
+	}
+
+	private static boolean hasEnclosingMount(MountInfo target, Collection<MountInfo> activeMounts) {
+		for (MountInfo other : activeMounts) {
+			if (other == target)
+				continue;
+			if (other.device().equals(target.device())
+					&& other.treeRoot().equals(target.treeRoot())
+					&& isProperAncestor(other.root(), target.root())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static String normalizeUnixPath(String path) {
+		int end = path.length();
+		while (end > 1 && path.charAt(end - 1) == '/')
+			end--;
+		return end == path.length() ? path : path.substring(0, end);
+	}
+
+	private static boolean isNetworkFs(String fsType) {
+		if (fsType == null)
+			return false;
+		String t = fsType.toLowerCase(Locale.ROOT);
+		return t.contains("nfs") || t.contains("cifs") || t.contains("smb") || t.contains("afp")
+				|| t.contains("sshfs") || t.contains("webdav") || t.contains("davfs") || t.contains("ftp")
+				|| t.contains("ceph") || t.contains("gluster") || t.contains("lustre") || t.contains("afs")
+				|| t.contains("ncpfs");
 	}
 
 	/**
