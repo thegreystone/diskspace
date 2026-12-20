@@ -34,6 +34,7 @@ import org.graalvm.nativeimage.Platforms;
 import org.graalvm.nativeimage.UnmanagedMemory;
 import org.graalvm.nativeimage.c.type.CCharPointer;
 import org.graalvm.nativeimage.c.type.CIntPointer;
+import org.graalvm.nativeimage.c.type.CTypeConversion;
 import org.graalvm.nativeimage.c.type.WordPointer;
 import org.graalvm.word.Pointer;
 import org.graalvm.word.WordFactory;
@@ -42,17 +43,21 @@ import se.hirt.diskspace.model.StorageProfile;
 import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.scan.Win32.HANDLE;
 
-import java.lang.ref.Cleaner;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -72,6 +77,10 @@ import java.util.logging.Logger;
  * <p>Scans whole local volumes only: the target must be the root directory of a drive-letter NTFS volume. A folder, a
  * volume mounted on a folder, a {@code subst} drive, or a mapped network drive is rejected by {@link #canScan(Volume)}
  * and again when the scan starts.
+ * <p>Single-use, per the {@link Scanner} contract. The coordinator thread owns the volume handle and the native
+ * buffers: it alone releases them, after the size workers have terminated, and {@link #cancel()} only signals. Stopping
+ * a scan early while keeping the partial tree is not supported: the tree is built from the whole MFT first and sized
+ * afterwards, so a scan stopped halfway would look complete while arbitrary folders are still missing their sizes.
  * <p><b>Native-image only.</b> All Win32 calls go through {@link Win32}'s {@code @CFunction}
  * bindings, which resolve only when running as a built native-image. {@link #isAvailable()} returns false in JVM dev
  * mode so {@code Scanner.forVolume(...)} falls back to {@link ParallelDirectoryScanner} there.
@@ -152,31 +161,44 @@ public final class MftScanner implements Scanner {
 
 	private static final int SCRATCH_DIR_BUFFER_SIZE = 64 * 1024;
 
-	/** Shared {@link Cleaner} for State's safety-net cleanup; see {@link State#cleanable}. */
-	private static final Cleaner CLEANER = Cleaner.create();
+	/** {@code sizeof(MFT_ENUM_DATA_V0)}: StartFileReferenceNumber, LowUsn and HighUsn, 8 bytes each. */
+	private static final int MFT_ENUM_DATA_SIZE = 24;
+	/** Size of a USN_RECORD_V2 up to its file name; see {@link #parseUsnRecord}. */
+	private static final int USN_RECORD_V2_HEADER_SIZE = 60;
+	/** Size of a FILE_ID_BOTH_DIR_INFO up to its file name; see {@link #consumeDirEntries}. */
+	private static final int DIR_INFO_FIXED_SIZE = 104;
 
 	/**
 	 * Pre-allocated unmanaged scratch for a single size-lookup task: a 24-byte FILE_ID_DESCRIPTOR plus a 64 KB
-	 * bulk-directory-info buffer. One ScratchSet is created per worker at scan start, borrowed from
-	 * {@link State#scratchPool} for the duration of each {@link #lookupDirectorySizes} call, and returned. Total native
-	 * footprint per scan is bounded at {@code SIZE_WORKER_THREADS * (24 + 64 KB)} regardless of how many directories
-	 * the volume contains.
+	 * bulk-directory-info buffer. One ScratchSet is created per worker when the volume is opened, borrowed from
+	 * {@link NativeVolume#scratchPool} for the duration of each {@link NativeVolume#lookupDirectorySizes} call, and
+	 * returned. Total native footprint per scan is bounded at {@code SIZE_WORKER_THREADS * (24 + 64 KB)} regardless of
+	 * how many directories the volume contains.
 	 */
 	private static final class ScratchSet implements AutoCloseable {
 		final Pointer descriptor;
 		final Pointer dirBuffer;
+		/** {@link #dirBuffer} as the parsers read it; see {@link MftScanner#consumeDirEntries}. */
+		final ByteBuffer dirView;
 
 		ScratchSet() {
+			// A constructor that throws leaves nobody holding the object, so nobody would call close(): whatever
+			// was allocated by then has to be freed here.
 			Pointer d = UnmanagedMemory.malloc(24);
-			Pointer b;
+			Pointer b = WordFactory.nullPointer();
+			ByteBuffer view;
 			try {
 				b = UnmanagedMemory.malloc(SCRATCH_DIR_BUFFER_SIZE);
-			} catch (RuntimeException e) {
+				view = CTypeConversion.asByteBuffer(b, SCRATCH_DIR_BUFFER_SIZE).order(ByteOrder.LITTLE_ENDIAN);
+			} catch (RuntimeException | Error e) {
+				if (b.isNonNull())
+					UnmanagedMemory.free(b);
 				UnmanagedMemory.free(d);
 				throw e;
 			}
 			this.descriptor = d;
 			this.dirBuffer = b;
+			this.dirView = view;
 		}
 
 		@Override
@@ -206,7 +228,7 @@ public final class MftScanner implements Scanner {
 	 * this ID, so the handle the enumeration runs on must be open on exactly this directory; see
 	 * {@link #isNtfsRootDirectory}.
 	 */
-	private static final long ROOT_FILE_ID = 0x0005_000000000005L;
+	static final long ROOT_FILE_ID = 0x0005_000000000005L;
 
 	/** {@code GetDriveTypeW} result for a drive letter that is mapped to a network share. */
 	private static final int DRIVE_REMOTE = 4;
@@ -236,7 +258,19 @@ public final class MftScanner implements Scanner {
 	/** Per-drive capability cache; see {@link #canScan(Volume)}. */
 	private static final ConcurrentMap<String, ProbeResult> CAN_SCAN_CACHE = new ConcurrentHashMap<>();
 
-	private volatile boolean cancelled;
+	private static final int OUTCOME_RUNNING = 0;
+	private static final int OUTCOME_CANCELLED = 1;
+	private static final int OUTCOME_DISPATCHED = 2;
+
+	private final VolumeOpener volumeOpener;
+	private final AtomicBoolean started = new AtomicBoolean();
+	/**
+	 * How the scan ended, decided once: {@link #cancel()} and the coordinator's terminal callback both move it away
+	 * from {@code RUNNING} with a compare-and-set, so exactly one of them wins.
+	 */
+	private final AtomicInteger outcome = new AtomicInteger(OUTCOME_RUNNING);
+	/** The size-worker pool of phase 2, once it exists. Created, awaited and discarded by the coordinator. */
+	private volatile ExecutorService sizeWorkers;
 	private volatile Thread coordinator;
 
 	// ── Hub progress (consumed by Scanner.hubState() from the JavaFX thread) ───────────
@@ -245,7 +279,7 @@ public final class MftScanner implements Scanner {
 	 * Phase 1 (USN enumeration) is bytes-blind — we know structure but not file sizes — so the hub borrows a fraction
 	 * of the arc's range to show enumeration progress. Phase 2 (size lookup) accumulates real bytes and falls through
 	 * to the default bytes/usedBytes arc, so the look matches {@link ParallelDirectoryScanner}. IDLE is the default;
-	 * flipped on scan() entry and back on completion/cancel.
+	 * flipped when the scan opens its volume and back on completion/cancel.
 	 */
 	private enum Phase {IDLE, ENUMERATING, SIZE_LOOKUP}
 
@@ -275,7 +309,7 @@ public final class MftScanner implements Scanner {
 	 * Live state during a scan; null when {@link #phase} is IDLE. {@link Scanner#hubState()} reads
 	 * {@code state.runningBytes} from here for phase 2 progress.
 	 */
-	private volatile State currentState;
+	private volatile BuildState currentState;
 	/**
 	 * Phase 1 occupies the first {@value} of the progress arc; phase 2 fills the rest. Empirically phase 1 is ~35% of
 	 * wall time on a populated SSD, but biasing slightly low keeps the arc moving forward instead of stalling near the
@@ -307,7 +341,7 @@ public final class MftScanner implements Scanner {
 	 * the volume when it was measured. Every call reads the letter's current mapping and compares both, so a letter
 	 * that has since been given to something else (a {@code subst} folder, another disk, a share) is probed again
 	 * rather than answered from the cache, whether or not the caller's {@link Volume} is up to date. A scan that fails
-	 * drops the entry as well; see {@link #enumerateAndBuild}.
+	 * drops the entry as well; see {@link #runScan}.
 	 */
 	public static boolean canScan(Volume v) {
 		if (!isAvailable())
@@ -610,84 +644,33 @@ public final class MftScanner implements Scanner {
 		}
 	}
 
-	/**
-	 * Issues {@code FSCTL_GET_NTFS_VOLUME_DATA} to populate {@link #totalMftRecords} and {@link #usedBytesForArc}, both
-	 * used by {@link #hubState()} to render an honest progress arc. Failures are logged at FINE and leave the fields at
-	 * 0 — the hub falls back to its indeterminate spinner for phase 1 in that case.
-	 * <pre>
-	 *   NTFS_VOLUME_DATA_BUFFER (64 bytes; newer kernels return 96 with extended fields):
-	 *     +0  LONGLONG VolumeSerialNumber
-	 *     +8  LONGLONG NumberSectors
-	 *     +16 LONGLONG TotalClusters
-	 *     +24 LONGLONG FreeClusters
-	 *     +32 LONGLONG TotalReserved
-	 *     +40 ULONG    BytesPerSector
-	 *     +44 ULONG    BytesPerCluster
-	 *     +48 ULONG    BytesPerFileRecordSegment   ← phase 1 denominator part 1
-	 *     +52 ULONG    ClustersPerFileRecordSegment
-	 *     +56 LONGLONG MftValidDataLength          ← phase 1 denominator part 2
-	 * </pre>
-	 */
-	private void queryNtfsVolumeData(HANDLE h) {
-		Pointer out = UnmanagedMemory.malloc(128); // oversize so newer kernels don't ERROR_MORE_DATA
-		CIntPointer bytesReturned = StackValueAlloc.intPtr();
-		try {
-			int ok = Win32.DeviceIoControl(h, FSCTL_GET_NTFS_VOLUME_DATA, WordFactory.nullPointer(), 0, out, 128,
-					bytesReturned, WordFactory.nullPointer());
-			if (ok == 0) {
-				int err = Win32.GetLastError();
-				LOG.fine(() -> "queryNtfsVolumeData: FSCTL_GET_NTFS_VOLUME_DATA failed err=" + err);
-				return;
-			}
-			long totalClusters = out.readLong(16);
-			long freeClusters = out.readLong(24);
-			int bytesPerCluster = out.readInt(44);
-			int bytesPerFrs = out.readInt(48);
-			long mftValidDataLength = out.readLong(56);
-			if (bytesPerFrs > 0)
-				totalMftRecords = mftValidDataLength / bytesPerFrs;
-			if (bytesPerCluster > 0)
-				usedBytesForArc = (totalClusters - freeClusters) * (long) bytesPerCluster;
-			LOG.fine(
-					() -> "queryNtfsVolumeData: totalMftRecords=" + totalMftRecords + " usedBytesForArc=" + usedBytesForArc);
-		} finally {
-			UnmanagedMemory.free(out);
-		}
+	// ── Scanner interface ─────────────────────────────────────────────────
+
+	public MftScanner() {
+		this(MftScanner::openNativeVolume);
 	}
 
-	// ── Scanner interface ─────────────────────────────────────────────────
+	/** For tests: scans whatever {@code volumeOpener} provides instead of an NTFS volume. */
+	MftScanner(VolumeOpener volumeOpener) {
+		this.volumeOpener = Objects.requireNonNull(volumeOpener, "volumeOpener");
+	}
 
 	@Override
 	public void scan(Path rootPath, ScanListener listener) {
-		cancelled = false;
+		Objects.requireNonNull(rootPath, "rootPath");
+		Objects.requireNonNull(listener, "listener");
+		if (!started.compareAndSet(false, true)) {
+			throw new IllegalStateException("MftScanner instances are single-use");
+		}
 		DirectoryNode root = new DirectoryNode(null, displayName(rootPath), rootPath);
 		listener.onStart(root);
 		LOG.info(() -> "Scan start: " + rootPath + " (strategy=mft)");
 		long startNanos = System.nanoTime();
 
-		coordinator = new Thread(() -> {
-			try {
-				enumerateAndBuild(rootPath, root, listener);
-				if (cancelled)
-					return;
-				root.sortBySizeRecursive();
-				ScanTiming.log(LOG, rootPath, root, startNanos, "mft");
-				listener.onComplete(root);
-			} catch (Throwable t) {
-				LOG.log(Level.SEVERE, "MftScanner failed for " + rootPath, t);
-				if (!cancelled)
-					listener.onError(t);
-			} finally {
-				// State.close() already ran inside enumerateAndBuild's try-with-resources
-				// (or inside cancel()), so the volume handle, worker pool, and scratch
-				// buffers are freed by now. Just clear the hub-progress references so the
-				// FX thread falls back to DEFAULT for any post-scan paint.
-				phase = Phase.IDLE;
-				currentState = null;
-			}
-		}, "DiskSpace-mft-" + rootPath);
-		coordinator.setDaemon(true);
-		coordinator.start();
+		Thread coord = new Thread(() -> runScan(rootPath, root, listener, startNanos), "DiskSpace-mft-" + rootPath);
+		coord.setDaemon(true);
+		coordinator = coord;
+		coord.start();
 	}
 
 	@Override
@@ -706,7 +689,7 @@ public final class MftScanner implements Scanner {
 			// "X files") render so the hub matches ParallelDirectoryScanner. Only the arc
 			// is overridden, mapping the bytes-vs-usedBytes ratio into the remaining 70%
 			// so it picks up where phase 1 left off instead of resetting to 0.
-			State s = currentState;
+			BuildState s = currentState;
 			long used = usedBytesForArc;
 			if (s == null || used <= 0)
 				return Scanner.HubState.DEFAULT;
@@ -717,51 +700,321 @@ public final class MftScanner implements Scanner {
 		return Scanner.HubState.DEFAULT;
 	}
 
+	/**
+	 * Announces the cancellation and returns; it releases nothing. The volume handle and the native buffers belong to
+	 * the coordinator thread, which gives them up in {@link #scanVolume} once the size workers have terminated. Closing
+	 * them from here, on the caller's thread, would pull them out from under workers that are still inside a native
+	 * call.
+	 * <p>
+	 * A call that does not win the transition does nothing at all. Either the scan was cancelled before, or its
+	 * terminal callback has been dispatched: the coordinator thread is then running the listener's code, or has ended,
+	 * and an interrupt would land in that code instead of in the scan.
+	 */
 	@Override
 	public void cancel() {
-		cancelled = true;
+		if (!outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_CANCELLED))
+			return;
 		phase = Phase.IDLE;
-		// Close the in-flight State (idempotent — coordinator's try-with-resources will
-		// re-call close() shortly without effect). This shuts down the worker pool, frees
-		// the scratch pool, and closes the volume handle, which makes any in-flight Win32
-		// syscall in the coordinator return an error and unwind promptly.
-		State s = currentState;
-		if (s != null) {
-			s.close();
-		}
-		currentState = null;
+		// Drops the lookups still queued and interrupts the workers. One that is inside a native call finishes that
+		// call first; the coordinator waits for it.
+		ExecutorService workers = sizeWorkers;
+		if (workers != null)
+			workers.shutdownNow();
 		Thread c = coordinator;
 		if (c != null)
 			c.interrupt();
 	}
 
-	// ── Enumeration + streaming tree build ───────────────────────────────
+	private boolean isCancelled() {
+		return outcome.get() == OUTCOME_CANCELLED;
+	}
+
+	boolean areWorkersTerminated() {
+		ExecutorService workers = sizeWorkers;
+		return workers == null || workers.isTerminated();
+	}
+
+	boolean awaitCoordinatorTermination(long timeout, TimeUnit unit) throws InterruptedException {
+		Thread c = coordinator;
+		if (c == null)
+			return true;
+		c.join(unit.toMillis(timeout));
+		return !c.isAlive();
+	}
+
+	// ── Coordinator ───────────────────────────────────────────────────────
 
 	/**
-	 * Per-scan state. Owns the volume handle, the size-worker pool, and the bounded scratch-buffer pool; releases all
-	 * of them on {@link #close()}. Construction is atomic: if any allocation fails, anything already allocated
-	 * (including the handle and pool the caller passed in) is freed before the constructor rethrows, so the caller
-	 * doesn't need its own try/catch.
-	 * <p>{@code close()} is idempotent and thread-safe — it's called both by {@link #enumerateAndBuild}'s
-	 * try-with-resources on the happy path and by {@link #cancel()} from outside the scan thread. The {@link Cleaner}
-	 * registration is a safety net for the edge case where neither path runs (e.g. coordinator thread killed without
-	 * unwinding).
+	 * Body of the coordinator thread. Runs the scan, then delivers at most one terminal callback, and only after
+	 * {@link #scanVolume} has returned: by then the size workers have terminated and the volume is closed, so the
+	 * listener receives a tree that nothing mutates any more.
 	 */
-	private static final class State implements AutoCloseable {
+	private void runScan(Path rootPath, DirectoryNode root, ScanListener listener, long startNanos) {
+		if (isCancelled())
+			return;
+		Throwable failure = null;
+		try {
+			scanVolume(rootPath, root, listener);
+			if (!isCancelled()) {
+				// Sanity: any node still QUEUED/SCANNING gets marked DONE.
+				finishUnscanned(root);
+				root.sortBySizeRecursive();
+			}
+		} catch (Throwable t) {
+			failure = t;
+		} finally {
+			// Clear the hub-progress references so the FX thread falls back to DEFAULT for any post-scan paint.
+			phase = Phase.IDLE;
+			currentState = null;
+		}
+		if (failure != null) {
+			if (isCancelled()) {
+				LOG.log(Level.FINE, "MftScanner for " + rootPath + " ended by cancel", failure);
+			} else {
+				LOG.log(Level.SEVERE, "MftScanner failed for " + rootPath, failure);
+				// The failure contradicts the cached canScan answer (the letter may have been remapped to a subst
+				// folder, another disk or a share, or the volume may be gone), so the next attempt has to probe again.
+				// Otherwise every rescan would pick this scanner again and fail the same way instead of falling back.
+				forgetProbeResult(rootPath);
+			}
+		}
+
+		// Single atomic winner between cancel() (RUNNING -> CANCELLED) and terminal dispatch (RUNNING -> DISPATCHED).
+		// The callbacks run outside the failure handler so that an exception thrown by the listener itself never
+		// triggers a second callback.
+		if (!outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_DISPATCHED))
+			return;
+		if (failure != null) {
+			listener.onError(failure);
+			return;
+		}
+		ScanTiming.log(LOG, rootPath, root, startNanos, "mft");
+		listener.onComplete(root);
+	}
+
+	/**
+	 * Opens the volume, builds the tree from its records and fills in the file sizes. Whichever way it ends (finished,
+	 * cancelled, failed), the volume and the size workers are given up in one place and one order: the pool is shut
+	 * down and waited for, however long that takes and whether or not this thread is interrupted, and only then is the
+	 * volume closed. Workers read through the volume's handle and write into its buffers from native calls that an
+	 * interrupt does not end, so releasing either while one is still running is a use after free.
+	 */
+	private void scanVolume(Path rootPath, DirectoryNode root, ScanListener listener) {
+		MftVolume volume = volumeOpener.open(rootPath, this::isCancelled);
+		ExecutorService workers = null;
+		try {
+			BuildState state = new BuildState(root);
+			currentState = state;
+			// Pre-register the scan root under the NTFS root directory's file ID so that the children of the
+			// volume root link to it during the streaming tree build.
+			root.setScanning();
+			state.nodesByFileId.put(ROOT_FILE_ID, root);
+			totalMftRecords = volume.totalMftRecords();
+			usedBytesForArc = volume.usedBytes();
+			phase = Phase.ENUMERATING;
+			enumerate(volume, state, listener);
+			if (isCancelled())
+				return;
+
+			// Enumeration complete, switch to size lookup. The hub now falls back to the default bytes-driven
+			// arc and text, the same look as ParallelDirectoryScanner.
+			phase = Phase.SIZE_LOOKUP;
+			workers = newSizeWorkerPool();
+			sizeWorkers = workers;
+			dispatchDirectorySizeLookups(volume, state, workers);
+			workers.shutdown();
+			awaitSizeWorkers(workers, state, listener);
+			Throwable workerFailure = state.workerFailure.get();
+			if (workerFailure instanceof Error e)
+				throw e;
+			if (workerFailure instanceof RuntimeException e)
+				throw e;
+			if (workerFailure != null)
+				throw new IllegalStateException("Size lookup failed", workerFailure);
+			if (!isCancelled()) {
+				// Final progress emission so the UI sees the last numbers.
+				listener.onProgress(state.runningFiles.sum(), state.runningBytes.sum(), state.latestName.get());
+			}
+		} finally {
+			// No nested finally around the wait on purpose: if it cannot be completed, the volume stays open. A leak
+			// is the lesser harm.
+			if (workers != null) {
+				workers.shutdownNow();
+				awaitTerminationUninterruptibly(workers);
+			}
+			volume.close();
+		}
+	}
+
+	/** Phase 1: reads the volume's records chunk by chunk and links them into the tree; see {@link #handleRecord}. */
+	private void enumerate(MftVolume volume, BuildState state, ScanListener listener) {
+		RecordSink sink = rec -> handleRecord(rec, state);
+		long lastProgressNanos = 0L;
+		long chunkCount = 0L;
+		long enumStart = System.nanoTime();
+		while (!isCancelled() && volume.readChunk(sink)) {
+			chunkCount++;
+			// Published for hubState(), which drives the phase 1 progress arc from them.
+			currentChunk = chunkCount;
+			currentNextFrn = volume.nextFileReference();
+			long now = System.nanoTime();
+			if (now - lastProgressNanos > PROGRESS_INTERVAL_NANOS) {
+				lastProgressNanos = now;
+				listener.onProgress(state.runningFiles.sum(), state.runningBytes.sum(), state.latestName.get());
+			}
+		}
+		long enumMs = (System.nanoTime() - enumStart) / 1_000_000L;
+		long chunks = chunkCount;
+		LOG.fine(() -> "enumerateMft: enumeration " + (isCancelled() ? "cancelled" : "complete") + " in " + enumMs
+				+ "ms across " + chunks + " chunks; " + state.nodesByFileId.size() + " directory nodes; "
+				+ state.filesByParentId.size() + " directories with file children; " + state.orphansByParentId.size()
+				+ " unresolved parent buckets");
+	}
+
+	/**
+	 * Phase 2: dispatches one size-lookup task per directory. Each task lists the directory once and takes the sizes of
+	 * all its files from that listing, a dramatic win over one lookup per file (3 syscalls per file × 3.7 M files vs ~3
+	 * syscalls per directory × 564 k directories).
+	 */
+	private void dispatchDirectorySizeLookups(MftVolume volume, BuildState state, ExecutorService workers) {
+		long dispatchStart = System.nanoTime();
+		try {
+			for (Map.Entry<Long, List<MftRecord>> entry : state.filesByParentId.entrySet()) {
+				if (isCancelled())
+					return;
+				long parentId = entry.getKey();
+				List<MftRecord> files = entry.getValue();
+				DirectoryNode parentNode = state.nodesByFileId.get(parentId);
+				if (parentNode == null)
+					continue; // parent never resolved (rare)
+				workers.execute(() -> lookUpSizes(volume, state, parentId, parentNode, files));
+			}
+		} catch (RejectedExecutionException e) {
+			// The pool was shut down under the loop, by cancel() or by a worker that failed. Both are picked up
+			// after the wait; anything else is a real error.
+			if (!isCancelled() && state.workerFailure.get() == null)
+				throw e;
+		}
+		long dispatchMs = (System.nanoTime() - dispatchStart) / 1_000_000L;
+		LOG.fine(() -> "enumerateMft: dispatched " + state.filesByParentId.size() + " directory size-lookup tasks in "
+				+ dispatchMs + "ms");
+	}
+
+	/** One size-lookup task, run on a size worker: charges the files of one directory to its node. */
+	private void lookUpSizes(
+			MftVolume volume, BuildState state, long directoryId, DirectoryNode parent, List<MftRecord> files) {
+		if (isCancelled() || state.workerFailure.get() != null)
+			return;
+		try {
+			// The listing returns every entry of the directory, including the subdirectories already handled
+			// during enumeration, so the volume filters by membership in this map.
+			Map<Long, MftRecord> wantedById = new HashMap<>(files.size() * 2);
+			for (MftRecord r : files)
+				wantedById.put(r.fileId(), r);
+			volume.lookupDirectorySizes(directoryId, wantedById, (file, size) -> {
+				parent.addFile(size);
+				if (size >= LARGE_FILE_THRESHOLD_BYTES) {
+					parent.addLargeFile(file.name(), size);
+				} else {
+					parent.addSmallerFileBytes(size);
+				}
+				state.runningFiles.increment();
+				state.runningBytes.add(size);
+				state.latestName.set(file.name());
+			});
+		} catch (Throwable t) {
+			// A lookup that throws would otherwise only end its own task and leave the totals short without a word.
+			// Fail the scan instead: stop the other lookups and let the coordinator report the first failure.
+			if (state.workerFailure.compareAndSet(null, t)) {
+				ExecutorService workers = sizeWorkers;
+				if (workers != null)
+					workers.shutdownNow();
+			}
+		}
+	}
+
+	/**
+	 * Waits until every size worker has terminated, emitting progress meanwhile so the hub's "X B / Y files" text keeps
+	 * moving through phase 2. There is no time limit, and an interrupt (which is how {@link #cancel()} cuts the wait
+	 * short) does not end it either: the caller releases the volume next, and that is only safe once no worker is left.
+	 */
+	private void awaitSizeWorkers(ExecutorService workers, BuildState state, ScanListener listener) {
+		LOG.fine("enumerateMft: waiting for size workers to drain");
+		long drainStart = System.nanoTime();
+		long lastEmitNanos = 0L;
+		boolean interrupted = false;
+		try {
+			while (true) {
+				try {
+					if (workers.awaitTermination(100, TimeUnit.MILLISECONDS))
+						break;
+				} catch (InterruptedException ie) {
+					interrupted = true;
+				}
+				if (isCancelled() || state.workerFailure.get() != null) {
+					workers.shutdownNow();
+					continue;
+				}
+				long now = System.nanoTime();
+				if (now - lastEmitNanos > PROGRESS_INTERVAL_NANOS) {
+					lastEmitNanos = now;
+					listener.onProgress(state.runningFiles.sum(), state.runningBytes.sum(), state.latestName.get());
+				}
+			}
+		} finally {
+			if (interrupted)
+				Thread.currentThread().interrupt();
+		}
+		long drainMs = (System.nanoTime() - drainStart) / 1_000_000L;
+		LOG.fine(() -> "enumerateMft: size workers done in " + drainMs + "ms; final files=" + state.runningFiles.sum()
+				+ " bytes=" + state.runningBytes.sum());
+	}
+
+	private static void awaitTerminationUninterruptibly(ExecutorService workers) {
+		boolean interrupted = false;
+		try {
+			while (!workers.isTerminated()) {
+				try {
+					workers.awaitTermination(1, TimeUnit.DAYS);
+				} catch (InterruptedException ie) {
+					interrupted = true;
+				}
+			}
+		} finally {
+			if (interrupted)
+				Thread.currentThread().interrupt();
+		}
+	}
+
+	private static ExecutorService newSizeWorkerPool() {
+		return Executors.newFixedThreadPool(SIZE_WORKER_THREADS, r -> {
+			Thread t = new Thread(r, "DiskSpace-mft-size");
+			t.setDaemon(true);
+			return t;
+		});
+	}
+
+	/** Drops the cached {@link #canScan} answer for the drive that {@code rootPath} is the root of, if it is one. */
+	private static void forgetProbeResult(Path rootPath) {
+		String drive = volumeRootDriveLetter(rootPath);
+		if (drive != null)
+			CAN_SCAN_CACHE.remove(drive);
+	}
+
+	// ── Streaming tree build ──────────────────────────────────────────────
+
+	/**
+	 * The Java side of one scan: the tree under construction and the bookkeeping that links records into it. It holds
+	 * no native resources, so it stays safe to read (by {@link MftScanner#hubState()}, for one) whatever state the
+	 * scan is in.
+	 */
+	static final class BuildState {
 		final DirectoryNode root;
-		final HANDLE volumeHandle;
-		final ExecutorService sizeWorkers;
-		/** N entries, one per worker, pre-allocated at construction. Workers borrow + return per task. */
-		final BlockingQueue<ScratchSet> scratchPool;
-		/**
-		 * All directory nodes seen so far, keyed by NTFS file ID. Concurrent because size workers may need to look up
-		 * the parent path during their lookups.
-		 */
+		/** All directory nodes seen so far, keyed by NTFS file ID. */
 		final ConcurrentMap<Long, DirectoryNode> nodesByFileId = new ConcurrentHashMap<>();
 		/**
 		 * File records (NOT directories) grouped by parent directory file ID. Filled during enumeration; consumed once
-		 * per directory by the size-lookup phase, which opens the directory and bulk-enumerates child sizes via
-		 * FileIdBothDirectoryInfo. Only the enumeration thread mutates this.
+		 * per directory by the size-lookup phase. Only the enumeration thread mutates this.
 		 */
 		final Map<Long, List<MftRecord>> filesByParentId = new HashMap<>();
 		/**
@@ -773,323 +1026,412 @@ public final class MftScanner implements Scanner {
 		final LongAdder runningFiles = new LongAdder();
 		final LongAdder runningBytes = new LongAdder();
 		final AtomicReference<String> latestName = new AtomicReference<>();
+		/** The first exception thrown by a size lookup, if any; it fails the scan. */
+		final AtomicReference<Throwable> workerFailure = new AtomicReference<>();
 
-		private final Cleaner.Cleanable cleanable;
-
-		State(DirectoryNode root, HANDLE volumeHandle, ExecutorService sizeWorkers, int workerCount) {
+		BuildState(DirectoryNode root) {
 			this.root = root;
-			this.volumeHandle = volumeHandle;
-			this.sizeWorkers = sizeWorkers;
+		}
+	}
 
-			List<ScratchSet> all = new ArrayList<>(workerCount);
-			BlockingQueue<ScratchSet> pool = new ArrayBlockingQueue<>(workerCount);
+	static void handleRecord(MftRecord rec, BuildState state) {
+		if (rec.name() == null || rec.name().isEmpty())
+			return;
+		// Skip reparse points (junctions, symlinks) to avoid double-counting under multiple paths.
+		if (rec.isReparse())
+			return;
+		if (rec.fileId() == ROOT_FILE_ID)
+			return; // root pre-registered
+
+		DirectoryNode parent = state.nodesByFileId.get(rec.parentId());
+		if (parent == null) {
+			// Park this record until its parent appears.
+			state.orphansByParentId.computeIfAbsent(rec.parentId(), k -> new ArrayList<>()).add(rec);
+			return;
+		}
+		if (rec.isDirectory()) {
+			Path childPath = parent.path() != null ? parent.path().resolve(rec.name()) : null;
+			DirectoryNode node = parent.addChild(rec.name(), childPath);
+			state.nodesByFileId.put(rec.fileId(), node);
+			drainOrphans(rec.fileId(), state);
+			node.markDone(); // tree-structurally complete; size aggregation continues via addFile walks
+		} else {
+			// Group files by parent — we'll dispatch one bulk-size-lookup task per directory
+			// once enumeration is done, which is dramatically cheaper than 3 syscalls per file.
+			state.filesByParentId.computeIfAbsent(rec.parentId(), k -> new ArrayList<>()).add(rec);
+		}
+	}
+
+	private static void drainOrphans(long parentId, BuildState state) {
+		List<MftRecord> orphans = state.orphansByParentId.remove(parentId);
+		if (orphans == null)
+			return;
+		for (MftRecord o : orphans)
+			handleRecord(o, state);
+	}
+
+	// ── Volume access ─────────────────────────────────────────────────────
+
+	/**
+	 * Opens what a scan of {@code rootPath} reads its records and sizes from. Production code has one implementation,
+	 * {@link MftScanner#openNativeVolume}; tests substitute their own, so that the scan's threading and the order in
+	 * which it gives things up can run on a JVM, where the Win32 bindings do not exist.
+	 */
+	@FunctionalInterface
+	interface VolumeOpener {
+		/**
+		 * @param cancelled
+		 * 		true once the scan has been cancelled; long-running calls on the returned volume poll it
+		 * @throws RuntimeException
+		 * 		if {@code rootPath} cannot be scanned this way; the scan then ends in {@code onError}
+		 */
+		MftVolume open(Path rootPath, BooleanSupplier cancelled);
+	}
+
+	/**
+	 * One open volume, for one scan. {@link #readChunk} and {@link #close} are called by the coordinator thread only;
+	 * {@link #lookupDirectorySizes} is called by the size workers, several at a time. The scan calls {@link #close}
+	 * exactly once, after every size worker has terminated.
+	 */
+	interface MftVolume {
+		/** Number of MFT records on the volume, or 0 if unknown. */
+		long totalMftRecords();
+
+		/** Bytes in use on the volume, or 0 if unknown. */
+		long usedBytes();
+
+		/**
+		 * Reads the next batch of records and passes each to {@code sink} on the calling thread.
+		 *
+		 * @return false when there are no more records; nothing was passed to {@code sink} then
+		 */
+		boolean readChunk(RecordSink sink);
+
+		/** Where the next {@link #readChunk} continues: the position after the last batch, as an MFT record number. */
+		long nextFileReference();
+
+		/**
+		 * Lists directory {@code directoryId} and reports the size of each entry whose file ID is a key of
+		 * {@code wantedById}. A directory that cannot be opened reports nothing.
+		 */
+		void lookupDirectorySizes(long directoryId, Map<Long, MftRecord> wantedById, SizeSink sink);
+
+		void close();
+	}
+
+	/** The production {@link VolumeOpener}: the NTFS volume that {@code rootPath} is the root directory of. */
+	static MftVolume openNativeVolume(Path rootPath, BooleanSupplier cancelled) {
+		return NativeVolume.open(rootPath, cancelled);
+	}
+
+	@FunctionalInterface
+	interface RecordSink {
+		void accept(MftRecord rec);
+	}
+
+	@FunctionalInterface
+	interface SizeSink {
+		void fileSize(MftRecord file, long size);
+	}
+
+	/**
+	 * The NTFS volume behind a drive letter: the handle on its root directory, the buffers of the record enumeration
+	 * and one {@link ScratchSet} per size worker. Everything is allocated in {@link #open} and released in
+	 * {@link #close}, apart from the enumeration buffers, which go as soon as the enumeration is exhausted.
+	 */
+	private static final class NativeVolume implements MftVolume {
+		private final HANDLE handle;
+		private final BooleanSupplier cancelled;
+		private final List<ScratchSet> allScratch = new ArrayList<>(SIZE_WORKER_THREADS);
+		/** One entry per size worker. Workers borrow one for the duration of a lookup and return it. */
+		private final BlockingQueue<ScratchSet> scratchPool;
+		/** {@code MFT_ENUM_DATA_V0} input of the enumeration; a null pointer once the enumeration is exhausted. */
+		private Pointer enumIn = WordFactory.nullPointer();
+		/** Output buffer of the enumeration, and a view of it for the parsers. */
+		private Pointer enumOut = WordFactory.nullPointer();
+		private ByteBuffer enumOutView;
+		private long totalMftRecords;
+		private long usedBytes;
+		private long nextFileReference;
+		private long chunkCount;
+		private boolean closed;
+
+		/**
+		 * Opens the NTFS volume that {@code rootPath} is the root directory of. Repeats what
+		 * {@link MftScanner#canScan} checks, because nothing forces a caller through {@code canScan} first, and
+		 * because its answer is cached while a drive letter can be remapped under a running app.
+		 */
+		static NativeVolume open(Path rootPath, BooleanSupplier cancelled) {
+			String drive = volumeRootDriveLetter(rootPath);
+			if (drive == null) {
+				throw new IllegalStateException(
+						"MftScanner only scans the root directory of a drive-letter volume; got " + rootPath);
+			}
+			// Process-wide and idempotent; canScan has normally done it already. Without it the size lookups would
+			// run with SeBackupPrivilege present in an elevated token but not enabled, and they rely on it to open
+			// folders that the caller's own access rights do not cover.
+			ensurePrivilegesEnabled();
+			if (isRemoteDrive(drive)) {
+				throw new IllegalStateException(drive + ":\\ is a network drive, so it cannot be scanned through the MFT.");
+			}
+			LOG.fine(() -> "enumerateMft: opening " + drive + ":\\ (NTFS root directory)");
+			HANDLE h = openVolume(drive);
+			if (h.isNull() || h.equal(Win32.invalidHandleValue())) {
+				throw new RuntimeException(
+						"Could not open volume " + drive + ": for raw read. Run DiskSpace as administrator (or with SeBackupPrivilege) to use the MFT scanner.");
+			}
 			try {
-				for (int i = 0; i < workerCount; i++) {
-					ScratchSet s = new ScratchSet();
-					all.add(s);
-					pool.add(s);
+				if (!isNtfsRootDirectory(h, drive)) {
+					throw new IllegalStateException(drive
+							+ ":\\ is not the root directory of an NTFS volume (a subst drive, for example), so it cannot be scanned through the MFT.");
 				}
-			} catch (RuntimeException e) {
-				// We've taken ownership of volumeHandle + sizeWorkers per the constructor's
-				// contract; on partial-allocation failure we have to release everything before
-				// rethrowing so the caller doesn't have to.
-				for (ScratchSet s : all) {
-					try {
-						s.close();
-					} catch (RuntimeException ignored) {
-					}
-				}
-				try {
-					sizeWorkers.shutdownNow();
-				} catch (RuntimeException ignored) {
-				}
-				if (volumeHandle.isNonNull() && !volumeHandle.equal(Win32.invalidHandleValue())) {
-					Win32.CloseHandle(volumeHandle);
-				}
+				return new NativeVolume(h, cancelled);
+			} catch (RuntimeException | Error e) {
+				// A constructor that fails releases what it allocated itself; the handle is still ours.
+				Win32.CloseHandle(h);
 				throw e;
 			}
-			this.scratchPool = pool;
+		}
 
-			// Cleanup action must NOT capture `this` (State) — that would keep State strongly
-			// reachable through the Cleaner and defeat the safety-net GC trigger.
-			this.cleanable = CLEANER.register(this, new CleanupAction(volumeHandle, sizeWorkers, all));
+		private NativeVolume(HANDLE handle, BooleanSupplier cancelled) {
+			this.handle = handle;
+			this.cancelled = cancelled;
+			try {
+				for (int i = 0; i < SIZE_WORKER_THREADS; i++)
+					allScratch.add(new ScratchSet());
+				scratchPool = new ArrayBlockingQueue<>(SIZE_WORKER_THREADS, false, allScratch);
+				enumIn = UnmanagedMemory.malloc(MFT_ENUM_DATA_SIZE);
+				enumOut = UnmanagedMemory.malloc(OUTPUT_BUFFER_SIZE);
+				enumOutView = CTypeConversion.asByteBuffer(enumOut, OUTPUT_BUFFER_SIZE).order(ByteOrder.LITTLE_ENDIAN);
+				enumIn.writeLong(0, 0L);                  // StartFileReferenceNumber
+				enumIn.writeLong(8, 0L);                  // LowUsn
+				enumIn.writeLong(16, Long.MAX_VALUE);     // HighUsn (covers all current records)
+				// Up front, so the hub arc has a real denominator during phase 1 (enumeration knows structure, not
+				// sizes). Failures are non-fatal; the hub falls back to the indeterminate spinner for phase 1.
+				queryNtfsVolumeData();
+			} catch (RuntimeException | Error e) {
+				releaseBuffers();
+				throw e;
+			}
+			LOG.fine(() -> "enumerateMft: volume handle opened, ioctl=0x" + Integer.toHexString(FSCTL_ENUM_USN_DATA)
+					+ ", buffers allocated (in=" + MFT_ENUM_DATA_SIZE + " out=" + OUTPUT_BUFFER_SIZE + ")");
+		}
+
+		/**
+		 * Issues {@code FSCTL_GET_NTFS_VOLUME_DATA} to populate {@link #totalMftRecords} and {@link #usedBytes}, both
+		 * used by {@link MftScanner#hubState()} to render an honest progress arc. Failures are logged at FINE and
+		 * leave the fields at 0.
+		 * <pre>
+		 *   NTFS_VOLUME_DATA_BUFFER (64 bytes; newer kernels return 96 with extended fields):
+		 *     +0  LONGLONG VolumeSerialNumber
+		 *     +8  LONGLONG NumberSectors
+		 *     +16 LONGLONG TotalClusters
+		 *     +24 LONGLONG FreeClusters
+		 *     +32 LONGLONG TotalReserved
+		 *     +40 ULONG    BytesPerSector
+		 *     +44 ULONG    BytesPerCluster
+		 *     +48 ULONG    BytesPerFileRecordSegment   ← phase 1 denominator part 1
+		 *     +52 ULONG    ClustersPerFileRecordSegment
+		 *     +56 LONGLONG MftValidDataLength          ← phase 1 denominator part 2
+		 * </pre>
+		 */
+		private void queryNtfsVolumeData() {
+			Pointer out = UnmanagedMemory.malloc(128); // oversize so newer kernels don't ERROR_MORE_DATA
+			CIntPointer bytesReturned = StackValueAlloc.intPtr();
+			try {
+				int ok = Win32.DeviceIoControl(handle, FSCTL_GET_NTFS_VOLUME_DATA, WordFactory.nullPointer(), 0, out, 128,
+						bytesReturned, WordFactory.nullPointer());
+				if (ok == 0) {
+					int err = Win32.GetLastError();
+					LOG.fine(() -> "queryNtfsVolumeData: FSCTL_GET_NTFS_VOLUME_DATA failed err=" + err);
+					return;
+				}
+				long totalClusters = out.readLong(16);
+				long freeClusters = out.readLong(24);
+				int bytesPerCluster = out.readInt(44);
+				int bytesPerFrs = out.readInt(48);
+				long mftValidDataLength = out.readLong(56);
+				if (bytesPerFrs > 0)
+					totalMftRecords = mftValidDataLength / bytesPerFrs;
+				if (bytesPerCluster > 0)
+					usedBytes = (totalClusters - freeClusters) * (long) bytesPerCluster;
+				LOG.fine(() -> "queryNtfsVolumeData: totalMftRecords=" + totalMftRecords + " usedBytesForArc=" + usedBytes);
+			} finally {
+				UnmanagedMemory.free(out);
+			}
+		}
+
+		@Override
+		public long totalMftRecords() {
+			return totalMftRecords;
+		}
+
+		@Override
+		public long usedBytes() {
+			return usedBytes;
+		}
+
+		@Override
+		public long nextFileReference() {
+			return nextFileReference;
+		}
+
+		@Override
+		public boolean readChunk(RecordSink sink) {
+			if (enumOut.isNull())
+				return false;
+			CIntPointer bytesReturned = StackValueAlloc.intPtr();
+			long ioctlStart = System.nanoTime();
+			int ok = Win32.DeviceIoControl(handle, FSCTL_ENUM_USN_DATA, enumIn, MFT_ENUM_DATA_SIZE, enumOut,
+					OUTPUT_BUFFER_SIZE, bytesReturned, WordFactory.nullPointer());
+			long ioctlMs = (System.nanoTime() - ioctlStart) / 1_000_000L;
+			if (ok == 0) {
+				int err = Win32.GetLastError();
+				if (err != ERROR_HANDLE_EOF)
+					throw new RuntimeException("DeviceIoControl(FSCTL_ENUM_USN_DATA) failed, err=" + err);
+				LOG.fine(() -> "enumerateMft: end of journal");
+				releaseEnumerationBuffers();
+				return false;
+			}
+			int returned = bytesReturned.read();
+			if (returned <= 8) {
+				// Only the next-FRN header was returned; no more records.
+				LOG.fine("enumerateMft: empty chunk, end of MFT");
+				releaseEnumerationBuffers();
+				return false;
+			}
+			long parseStart = System.nanoTime();
+			int records = parseUsnChunk(enumOutView, returned, sink);
+			long parseMs = (System.nanoTime() - parseStart) / 1_000_000L;
+
+			// The output begins with the 8-byte file reference number to continue from. Feed it back into the input.
+			long next = enumOutView.getLong(0);
+			enumIn.writeLong(0, next);
+			nextFileReference = next;
+
+			long chunkNo = ++chunkCount;
+			LOG.fine(() -> String.format("enumerateMft: chunk=%d bytes=%d records=%d ioctl=%dms parse=%dms nextFRN=0x%x",
+					chunkNo, returned, records, ioctlMs, parseMs, next));
+			return true;
+		}
+
+		/**
+		 * Opens directory {@code directoryId} by file ID, with the volume handle as the hint for which volume, and
+		 * lists it via {@code FileIdBothDirectoryInfo}, which returns the file ID and the size of every child in one
+		 * syscall per buffer. Does no allocation of its own: the buffers come from the scratch pool.
+		 */
+		@Override
+		public void lookupDirectorySizes(long directoryId, Map<Long, MftRecord> wantedById, SizeSink sink) {
+			ScratchSet scratch;
+			try {
+				scratch = scratchPool.take();
+			} catch (InterruptedException ie) {
+				Thread.currentThread().interrupt();
+				return;
+			}
+			try {
+				// FILE_ID_DESCRIPTOR layout (24 bytes):
+				//   +0  DWORD dwSize = 24
+				//   +4  DWORD Type = FileIdType (0)
+				//   +8  LARGE_INTEGER FileId   (union; only the FileIdType variant is populated)
+				//  +16  ... padding to 24
+				Pointer desc = scratch.descriptor;
+				desc.writeInt(0, 24);
+				desc.writeInt(4, FILE_ID_TYPE);
+				desc.writeLong(8, directoryId);
+				// FILE_LIST_DIRECTORY is required for GetFileInformationByHandleEx to enumerate
+				// the directory's children — opening with 0 access succeeds but the subsequent
+				// directory-info query silently returns false.
+				HANDLE dirHandle = Win32.OpenFileById(handle, desc, FILE_LIST_DIRECTORY,
+						FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, WordFactory.nullPointer(),
+						FILE_FLAG_BACKUP_SEMANTICS);
+				if (dirHandle.isNull() || dirHandle.equal(Win32.invalidHandleValue()))
+					return;
+				try {
+					boolean restart = true;
+					// Polled between buffers so that a cancelled scan lets go of a large directory after the call in
+					// flight: the coordinator cannot release the volume until this worker is done with it.
+					while (!cancelled.getAsBoolean()) {
+						int ok = Win32.GetFileInformationByHandleEx(dirHandle,
+								restart ? FILE_ID_BOTH_DIR_RESTART_INFO : FILE_ID_BOTH_DIR_INFO, scratch.dirBuffer,
+								SCRATCH_DIR_BUFFER_SIZE);
+						restart = false;
+						if (ok == 0)
+							break; // ERROR_NO_MORE_FILES is the normal exit
+						consumeDirEntries(scratch.dirView, wantedById, sink);
+					}
+				} finally {
+					Win32.CloseHandle(dirHandle);
+				}
+			} finally {
+				scratchPool.offer(scratch);
+			}
+		}
+
+		private void releaseEnumerationBuffers() {
+			enumOutView = null;
+			if (enumIn.isNonNull()) {
+				UnmanagedMemory.free(enumIn);
+				enumIn = WordFactory.nullPointer();
+			}
+			if (enumOut.isNonNull()) {
+				UnmanagedMemory.free(enumOut);
+				enumOut = WordFactory.nullPointer();
+			}
+		}
+
+		private void releaseBuffers() {
+			releaseEnumerationBuffers();
+			for (ScratchSet s : allScratch)
+				s.close();
+			allScratch.clear();
 		}
 
 		@Override
 		public void close() {
-			cleanable.clean(); // idempotent: Cleaner runs the action at most once
-		}
-	}
-
-	/**
-	 * Cleanup action held by {@link State#cleanable}. Idempotent (a {@link Cleaner.Cleanable} only runs once, plus the
-	 * {@link #closed} guard for defensive depth). Holds direct references to the native resources — does NOT reference
-	 * the owning {@link State}, so the Cleaner can detect State becoming unreachable and run as a fallback.
-	 */
-	private static final class CleanupAction implements Runnable {
-		private final HANDLE volumeHandle;
-		private final ExecutorService sizeWorkers;
-		private final List<ScratchSet> allScratch;
-		private final AtomicBoolean closed = new AtomicBoolean(false);
-
-		CleanupAction(HANDLE volumeHandle, ExecutorService sizeWorkers, List<ScratchSet> allScratch) {
-			this.volumeHandle = volumeHandle;
-			this.sizeWorkers = sizeWorkers;
-			this.allScratch = allScratch;
-		}
-
-		@Override
-		public void run() {
-			if (!closed.compareAndSet(false, true))
+			if (closed)
 				return;
-			try {
-				sizeWorkers.shutdownNow();
-			} catch (RuntimeException ignored) {
-			}
-			for (ScratchSet s : allScratch) {
-				try {
-					s.close();
-				} catch (RuntimeException ignored) {
-				}
-			}
-			if (volumeHandle.isNonNull() && !volumeHandle.equal(Win32.invalidHandleValue())) {
-				Win32.CloseHandle(volumeHandle);
-			}
+			closed = true;
+			releaseBuffers();
+			Win32.CloseHandle(handle);
 		}
 	}
 
-	/**
-	 * Runs the scan for {@code rootPath}. A scan that fails also drops the drive's entry from the {@link #canScan}
-	 * cache: the failure contradicts the cached answer (the letter may have been remapped to a {@code subst} folder,
-	 * another disk or a network share, or the volume may be gone), so the next attempt has to probe again. Otherwise
-	 * every rescan would pick this scanner again and fail the same way instead of falling back.
-	 */
-	private void enumerateAndBuild(Path rootPath, DirectoryNode root, ScanListener listener) {
-		String drive = volumeRootDriveLetter(rootPath);
-		if (drive == null) {
-			throw new IllegalStateException(
-					"MftScanner only scans the root directory of a drive-letter volume; got " + rootPath);
-		}
-		try {
-			enumerateDrive(drive, rootPath, root, listener);
-		} catch (RuntimeException | Error e) {
-			// A cancelled scan fails because it was cancelled, which says nothing about the drive.
-			if (!cancelled)
-				CAN_SCAN_CACHE.remove(drive);
-			throw e;
-		}
-	}
+	// ── Record parsers ────────────────────────────────────────────────────
+	//
+	// These read through little-endian ByteBuffers rather than raw pointers. In the scanner the buffers are views of
+	// the native memory the kernel filled; in tests they are ordinary heap buffers, which is what lets the layouts
+	// below be checked on a JVM. A view is also bounds-checked, so a malformed length cannot send a read outside the
+	// buffer.
 
 	/**
-	 * Opens {@code drive}'s root directory and scans the volume. Repeats what {@link #canScan} checks, because nothing
-	 * forces a caller through {@code canScan} first, and because its answer is cached while a drive letter can be
-	 * remapped under a running app.
+	 * Parses the records of one {@code FSCTL_ENUM_USN_DATA} output buffer, of which the first {@code returned} bytes
+	 * are valid, and passes each to {@code sink}. Returns the number of records passed on.
 	 */
-	private void enumerateDrive(String drive, Path rootPath, DirectoryNode root, ScanListener listener) {
-		// Process-wide and idempotent; canScan has normally done it already. Without it the size lookups would run
-		// with SeBackupPrivilege present in an elevated token but not enabled, and they rely on it to open folders
-		// that the caller's own access rights do not cover.
-		ensurePrivilegesEnabled();
-		if (isRemoteDrive(drive)) {
-			throw new IllegalStateException(drive + ":\\ is a network drive, so it cannot be scanned through the MFT.");
-		}
-		LOG.fine(() -> "enumerateMft: opening " + drive + ":\\ (NTFS root directory)");
-		HANDLE h = openVolume(drive);
-		if (h.isNull() || h.equal(Win32.invalidHandleValue())) {
-			throw new RuntimeException(
-					"Could not open volume " + drive + ": for raw read. Run DiskSpace as administrator (or with SeBackupPrivilege) to use the MFT scanner.");
-		}
-		if (!isNtfsRootDirectory(h, drive)) {
-			Win32.CloseHandle(h);
-			throw new IllegalStateException(drive
-					+ ":\\ is not the root directory of an NTFS volume (a subst drive, for example), so it cannot be scanned through the MFT.");
-		}
-		ExecutorService workers;
-		try {
-			workers = Executors.newFixedThreadPool(SIZE_WORKER_THREADS, r -> {
-				Thread t = new Thread(r, "DiskSpace-mft-size");
-				t.setDaemon(true);
-				return t;
-			});
-		} catch (RuntimeException e) {
-			Win32.CloseHandle(h);
-			throw e;
-		}
-
-		// State takes ownership of h + workers and pre-allocates the bounded scratch pool.
-		// On any allocation failure inside the constructor it frees everything before
-		// rethrowing, so we don't need a separate catch here.
-		try (State state = new State(root, h, workers, SIZE_WORKER_THREADS)) {
-			currentState = state;
-			runEnumeration(rootPath, root, listener, h, workers, state);
-		}
-	}
-
-	/**
-	 * Body of {@link #enumerateAndBuild}, factored out so the try-with-resources block stays readable. State + handle +
-	 * workers are owned by the caller's {@code State} and will be released by its {@code close()} regardless of how
-	 * this method exits.
-	 */
-	private void runEnumeration(
-			Path rootPath, DirectoryNode root, ScanListener listener, HANDLE h, ExecutorService workers, State state) {
-		// Pre-register the scan-root DirectoryNode under the NTFS volume root file ID so
-		// children of the volume root link to it during streaming tree build.
-		root.setScanning();
-		state.nodesByFileId.put(ROOT_FILE_ID, root);
-
-		// Query NTFS layout up front so the hub arc has a real denominator during phase 1
-		// (USN enumeration is bytes-blind — we won't know any file sizes until phase 2).
-		// Failures are non-fatal; we just fall back to the indeterminate spinner for phase 1.
-		queryNtfsVolumeData(h);
-		currentNextFrn = 0L;
-		currentChunk = 0L;
-		phase = Phase.ENUMERATING;
-
-		LOG.fine(() -> "enumerateMft: volume handle opened, ioctl=0x" + Integer.toHexString(FSCTL_ENUM_USN_DATA));
-
-		// MFT_ENUM_DATA_V0: 24 bytes. Initial: StartFRN=0, LowUsn=0, HighUsn=Long.MAX_VALUE.
-		Pointer inBuf = UnmanagedMemory.malloc(24);
-		Pointer outBuf = UnmanagedMemory.malloc(OUTPUT_BUFFER_SIZE);
-		try {
-			inBuf.writeLong(0, 0L);                  // StartFileReferenceNumber
-			inBuf.writeLong(8, 0L);                  // LowUsn
-			inBuf.writeLong(16, Long.MAX_VALUE);     // HighUsn (covers all current records)
-
-			CIntPointer bytesReturned = StackValueAlloc.intPtr();
-
-			LOG.fine(
-					() -> "enumerateMft: buffers allocated (in=24 out=" + OUTPUT_BUFFER_SIZE + "), entering DeviceIoControl loop");
-
-			long lastProgressNanos = 0L;
-			long chunkCount = 0;
-			long enumStart = System.nanoTime();
-
-			while (!cancelled) {
-				long ioctlStart = System.nanoTime();
-				int ok = Win32.DeviceIoControl(h, FSCTL_ENUM_USN_DATA, inBuf, 24, outBuf, OUTPUT_BUFFER_SIZE,
-						bytesReturned, WordFactory.nullPointer());
-				long ioctlMs = (System.nanoTime() - ioctlStart) / 1_000_000L;
-				if (ok == 0) {
-					int err = Win32.GetLastError();
-					if (err == ERROR_HANDLE_EOF) {
-						LOG.fine(() -> "enumerateMft: end of journal");
-						break;
-					}
-					throw new RuntimeException("DeviceIoControl(FSCTL_ENUM_USN_DATA) failed, err=" + err);
-				}
-				int returned = bytesReturned.read();
-				if (returned <= 8) {
-					// Only the next-FRN header was returned; no more records.
-					LOG.fine("enumerateMft: empty chunk, end of MFT");
-					break;
-				}
-				chunkCount++;
-				currentChunk = chunkCount;
-				long parseStart = System.nanoTime();
-				int dirCount = parseUsnChunk(outBuf, returned, state);
-				long parseMs = (System.nanoTime() - parseStart) / 1_000_000L;
-
-				// Output begins with 8-byte next-StartFRN. Feed it back into the input. Also
-				// publish to currentNextFrn so hubState() can drive the phase 1 progress arc.
-				long nextStartFrn = outBuf.readLong(0);
-				inBuf.writeLong(0, nextStartFrn);
-				currentNextFrn = nextStartFrn;
-
-				final long chunkNo = chunkCount;
-				final long imap = state.nodesByFileId.size();
-				LOG.fine(() -> String.format(
-						"enumerateMft: chunk=%d bytes=%d dirs=%d nodes=%d ioctl=%dms parse=%dms nextFRN=0x%x", chunkNo,
-						returned, dirCount, imap, ioctlMs, parseMs, nextStartFrn));
-
-				long now = System.nanoTime();
-				if (now - lastProgressNanos > PROGRESS_INTERVAL_NANOS) {
-					lastProgressNanos = now;
-					listener.onProgress(state.runningFiles.sum(), state.runningBytes.sum(), state.latestName.get());
-				}
-			}
-			long enumMs = (System.nanoTime() - enumStart) / 1_000_000L;
-			LOG.fine(
-					"enumerateMft: enumeration complete in " + enumMs + "ms across " + chunkCount + " chunks; " + state.nodesByFileId.size() + " directory nodes; " + state.filesByParentId.size() + " directories with file children; " + state.orphansByParentId.size() + " unresolved parent buckets");
-		} finally {
-			UnmanagedMemory.free(inBuf);
-			UnmanagedMemory.free(outBuf);
-		}
-
-		// Phase transition: enumeration complete, switch to size-lookup phase. The hub now
-		// falls back to the default bytes-driven arc + text — same look as ParallelDirectoryScanner.
-		phase = Phase.SIZE_LOOKUP;
-
-		// Dispatch one bulk-size-lookup task per directory.
-		long dispatchStart = System.nanoTime();
-		dispatchDirectorySizeLookups(state);
-		long dispatchMs = (System.nanoTime() - dispatchStart) / 1_000_000L;
-		LOG.fine(
-				"enumerateMft: dispatched " + state.filesByParentId.size() + " directory size-lookup tasks in " + dispatchMs + "ms");
-
-		// Wait for size workers to finish. They use the volume handle as OpenFileById hint,
-		// so we keep it open until they're done. Poll in short slices so we can emit
-		// onProgress periodically — without this the hub's "X B / Y files" text would freeze
-		// at 0 throughout phase 2 even though state.runningBytes is climbing.
-		LOG.fine("enumerateMft: waiting for size workers to drain");
-		long drainStart = System.nanoTime();
-		long drainTimeoutNanos = TimeUnit.MINUTES.toNanos(10);
-		long lastEmitNanos = 0L;
-		workers.shutdown();
-		try {
-			while (!workers.awaitTermination(100, TimeUnit.MILLISECONDS)) {
-				if (cancelled) {
-					workers.shutdownNow();
-					break;
-				}
-				if (System.nanoTime() - drainStart > drainTimeoutNanos) {
-					LOG.warning("enumerateMft: size workers did not terminate within 10 minutes");
-					workers.shutdownNow();
-					break;
-				}
-				long now = System.nanoTime();
-				if (now - lastEmitNanos > PROGRESS_INTERVAL_NANOS) {
-					lastEmitNanos = now;
-					listener.onProgress(state.runningFiles.sum(), state.runningBytes.sum(), state.latestName.get());
-				}
-			}
-		} catch (InterruptedException ie) {
-			Thread.currentThread().interrupt();
-		}
-		long drainMs = (System.nanoTime() - drainStart) / 1_000_000L;
-		LOG.fine(
-				"enumerateMft: size workers done in " + drainMs + "ms; final files=" + state.runningFiles.sum() + " bytes=" + state.runningBytes.sum());
-
-		// Final progress emission so UI sees the last numbers.
-		listener.onProgress(state.runningFiles.sum(), state.runningBytes.sum(), state.latestName.get());
-
-		// Sanity: any node still QUEUED/SCANNING gets marked DONE.
-		finishUnscanned(root);
-	}
-
-	/**
-	 * Parses one FSCTL_ENUM_USN_DATA chunk. Returns the number of directory records seen (handy for FINE diagnostics).
-	 */
-	private int parseUsnChunk(Pointer out, int returned, State state) {
-		int dirCount = 0;
+	static int parseUsnChunk(ByteBuffer out, int returned, RecordSink sink) {
+		int records = 0;
+		// Whatever the caller was told, there is nothing to read past the end of the buffer.
+		int end = Math.min(returned, out.limit());
 		// First 8 bytes are the next-FRN; records start at offset 8.
 		int offset = 8;
-		while (offset < returned) {
-			int recordLength = out.readInt(offset);
-			if (recordLength <= 0 || offset + recordLength > returned)
+		while (offset + 4 <= end) {
+			int recordLength = out.getInt(offset);
+			if (recordLength <= 0 || recordLength > end - offset)
 				break;
 			MftRecord rec = parseUsnRecord(out, offset);
 			if (rec != null) {
-				if (rec.isDirectory)
-					dirCount++;
-				handleRecord(rec, state);
+				records++;
+				sink.accept(rec);
 			}
 			offset += recordLength;
 		}
-		return dirCount;
+		return records;
 	}
 
 	/**
-	 * Parses one USN_RECORD_V2 entry at {@code offset} within the output buffer.
+	 * Parses one USN_RECORD_V2 entry at {@code offset}. Returns {@code null} for a record of another version, one too
+	 * short to be a V2 record, or one that claims to extend past the end of the buffer; a name that does not lie inside
+	 * the record is left {@code null}.
 	 * <pre>
 	 *   USN_RECORD_V2 (60-byte header + UTF-16LE name):
 	 *     +0  DWORD RecordLength
@@ -1108,24 +1450,25 @@ public final class MftScanner implements Scanner {
 	 *     +60 WCHAR FileName[FileNameLength/2]
 	 * </pre>
 	 */
-	private MftRecord parseUsnRecord(Pointer out, int offset) {
-		short majorVersion = out.readShort(offset + 4);
+	static MftRecord parseUsnRecord(ByteBuffer out, int offset) {
+		int recordLength = out.getInt(offset);
+		if (recordLength < USN_RECORD_V2_HEADER_SIZE || recordLength > out.limit() - offset)
+			return null;
+		short majorVersion = out.getShort(offset + 4);
 		if (majorVersion != 2) {
 			// V3+ widens fileId to 128 bits — different layout, skip for now.
 			return null;
 		}
-		long fileId = out.readLong(offset + 8);
-		long parentId = out.readLong(offset + 16);
-		int attrs = out.readInt(offset + 52);
-		int nameLenBytes = out.readShort(offset + 56) & 0xFFFF;
-		int nameOffset = out.readShort(offset + 58) & 0xFFFF;
+		long fileId = out.getLong(offset + 8);
+		long parentId = out.getLong(offset + 16);
+		int attrs = out.getInt(offset + 52);
+		int nameLenBytes = out.getShort(offset + 56) & 0xFFFF;
+		int nameOffset = out.getShort(offset + 58) & 0xFFFF;
 
 		String name = null;
-		if (nameLenBytes > 0 && nameOffset >= 60) {
+		if (nameLenBytes > 0 && nameOffset >= USN_RECORD_V2_HEADER_SIZE && nameOffset + nameLenBytes <= recordLength) {
 			byte[] nameBytes = new byte[nameLenBytes];
-			for (int i = 0; i < nameLenBytes; i++) {
-				nameBytes[i] = out.readByte(offset + nameOffset + i);
-			}
+			out.get(offset + nameOffset, nameBytes, 0, nameLenBytes);
 			name = new String(nameBytes, StandardCharsets.UTF_16LE);
 		}
 
@@ -1134,129 +1477,9 @@ public final class MftScanner implements Scanner {
 		return new MftRecord(fileId, parentId, name, isDirectory, isReparse);
 	}
 
-	private void handleRecord(MftRecord rec, State state) {
-		if (rec.name == null || rec.name.isEmpty())
-			return;
-		// Skip reparse points (junctions, symlinks) to avoid double-counting under multiple paths.
-		if (rec.isReparse)
-			return;
-		if (rec.fileId == ROOT_FILE_ID)
-			return; // root pre-registered
-
-		DirectoryNode parent = state.nodesByFileId.get(rec.parentId);
-		if (parent == null) {
-			// Park this record until its parent appears.
-			state.orphansByParentId.computeIfAbsent(rec.parentId, k -> new ArrayList<>()).add(rec);
-			return;
-		}
-		if (rec.isDirectory) {
-			Path childPath = parent.path() != null ? parent.path().resolve(rec.name) : null;
-			DirectoryNode node = parent.addChild(rec.name, childPath);
-			state.nodesByFileId.put(rec.fileId, node);
-			drainOrphans(rec.fileId, state);
-			node.markDone(); // tree-structurally complete; size aggregation continues via addFile walks
-		} else {
-			// Group files by parent — we'll dispatch one bulk-size-lookup task per directory
-			// once enumeration is done, which is dramatically cheaper than 3 syscalls per file.
-			state.filesByParentId.computeIfAbsent(rec.parentId, k -> new ArrayList<>()).add(rec);
-		}
-	}
-
-	private void drainOrphans(long parentId, State state) {
-		List<MftRecord> orphans = state.orphansByParentId.remove(parentId);
-		if (orphans == null)
-			return;
-		for (MftRecord o : orphans)
-			handleRecord(o, state);
-	}
-
-	/**
-	 * Dispatches one size-lookup task per directory. Each task opens the directory by file ID and bulk-enumerates child
-	 * entries via {@code GetFileInformationByHandleEx} with {@code FileIdBothDirectoryInfo}, which returns FileId +
-	 * EndOfFile for every child in one syscall — a dramatic win over the previous one-OpenFileById-per-file pattern (3
-	 * syscalls per file × 3.7 M files vs ~3 syscalls per directory × 564 k directories).
-	 */
-	private void dispatchDirectorySizeLookups(State state) {
-		for (Map.Entry<Long, List<MftRecord>> entry : state.filesByParentId.entrySet()) {
-			long parentId = entry.getKey();
-			List<MftRecord> files = entry.getValue();
-			DirectoryNode parentNode = state.nodesByFileId.get(parentId);
-			if (parentNode == null)
-				continue; // parent never resolved (rare)
-			state.sizeWorkers.execute(() -> {
-				if (cancelled)
-					return;
-				ScratchSet scratch;
-				try {
-					scratch = state.scratchPool.take();
-				} catch (InterruptedException ie) {
-					Thread.currentThread().interrupt();
-					return;
-				}
-				try {
-					lookupDirectorySizes(state.volumeHandle, parentId, parentNode, files, state, scratch);
-				} finally {
-					// Return to the pool. If the queue is somehow full (shouldn't happen —
-					// pool capacity matches worker count), drop on the floor; CleanupAction
-					// will free it at scan end.
-					state.scratchPool.offer(scratch);
-				}
-			});
-		}
-	}
-
-	/**
-	 * Opens directory {@code parentId}, enumerates its entries via {@code FileIdBothDirectoryInfo}, and populates sizes
-	 * on the parent node for every child file we recorded during USN enum. The caller is responsible for borrowing
-	 * {@code scratch} from {@link State#scratchPool} before the call and returning it after; this method does no
-	 * allocation of its own.
-	 */
-	private static void lookupDirectorySizes(
-			HANDLE volumeHint, long dirId, DirectoryNode parent, List<MftRecord> files,
-			State state, ScratchSet scratch) {
-		// Build a fast lookup of file IDs we care about. NtQueryDirectoryFile returns ALL
-		// entries (including subdirectories which we already processed during USN enum),
-		// so we filter by membership in this map.
-		Map<Long, MftRecord> wantedById = new HashMap<>(files.size() * 2);
-		for (MftRecord r : files)
-			wantedById.put(r.fileId, r);
-
-		// FILE_ID_DESCRIPTOR layout (24 bytes):
-		//   +0  DWORD dwSize = 24
-		//   +4  DWORD Type = FileIdType (0)
-		//   +8  LARGE_INTEGER FileId   (union; only the FileIdType variant is populated)
-		//  +16  ... padding to 24
-		Pointer desc = scratch.descriptor;
-		desc.writeInt(0, 24);
-		desc.writeInt(4, FILE_ID_TYPE);
-		desc.writeLong(8, dirId);
-		// FILE_LIST_DIRECTORY is required for GetFileInformationByHandleEx to enumerate
-		// the directory's children — opening with 0 access succeeds but the subsequent
-		// directory-info query silently returns false.
-		HANDLE dirHandle = Win32.OpenFileById(volumeHint, desc, FILE_LIST_DIRECTORY,
-				FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, WordFactory.nullPointer(),
-				FILE_FLAG_BACKUP_SEMANTICS);
-		if (dirHandle.isNull() || dirHandle.equal(Win32.invalidHandleValue()))
-			return;
-		try {
-			Pointer buf = scratch.dirBuffer;
-			boolean restart = true;
-			while (true) {
-				int ok = Win32.GetFileInformationByHandleEx(dirHandle,
-						restart ? FILE_ID_BOTH_DIR_RESTART_INFO : FILE_ID_BOTH_DIR_INFO, buf, SCRATCH_DIR_BUFFER_SIZE);
-				restart = false;
-				if (ok == 0)
-					break; // ERROR_NO_MORE_FILES is the normal exit
-				consumeDirEntries(buf, wantedById, parent, state);
-			}
-		} finally {
-			Win32.CloseHandle(dirHandle);
-		}
-	}
-
 	/**
 	 * Walks a chained sequence of {@code FILE_ID_BOTH_DIR_INFO} records in {@code buf}, and for any entry whose FileId
-	 * is in {@code wantedById} populates the parent counters with the entry's EndOfFile size.
+	 * is in {@code wantedById} reports the entry's EndOfFile size to {@code sink}.
 	 * <pre>
 	 *   FILE_ID_BOTH_DIR_INFO layout (chained via NextEntryOffset):
 	 *     +0   DWORD NextEntryOffset
@@ -1277,30 +1500,25 @@ public final class MftScanner implements Scanner {
 	 *     +104 WCHAR FileName[FileNameLength/2]
 	 * </pre>
 	 */
-	private static void consumeDirEntries(
-			Pointer buf, Map<Long, MftRecord> wantedById, DirectoryNode parent, State state) {
+	static void consumeDirEntries(ByteBuffer buf, Map<Long, MftRecord> wantedById, SizeSink sink) {
+		// The last offset at which the fixed part of an entry still fits; nothing valid can start beyond it.
+		int lastStart = buf.limit() - DIR_INFO_FIXED_SIZE;
 		int offset = 0;
-		while (true) {
-			int nextOffset = buf.readInt(offset);
-			int attrs = buf.readInt(offset + 56);
+		while (offset <= lastStart) {
+			int nextOffset = buf.getInt(offset);
+			int attrs = buf.getInt(offset + 56);
 			// Skip subdirectories and reparse points — we only want files here.
 			if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
-				long fileId = buf.readLong(offset + 96);
+				long fileId = buf.getLong(offset + 96);
 				MftRecord rec = wantedById.get(fileId);
-				if (rec != null) {
-					long size = buf.readLong(offset + 40);
-					parent.addFile(size);
-					if (size >= LARGE_FILE_THRESHOLD_BYTES) {
-						parent.addLargeFile(rec.name, size);
-					} else {
-						parent.addSmallerFileBytes(size);
-					}
-					state.runningFiles.increment();
-					state.runningBytes.add(size);
-					state.latestName.set(rec.name);
-				}
+				if (rec != null)
+					sink.fileSize(rec, buf.getLong(offset + 40));
 			}
-			if (nextOffset == 0)
+			// 0 marks the last entry. Any other link has to lead past the fixed part of this entry and leave room
+			// for the fixed part of the next; one that does not is not a link, and it is checked against the room
+			// that is left instead of being added first, because a large enough value wraps the sum around to a
+			// negative offset.
+			if (nextOffset < DIR_INFO_FIXED_SIZE || nextOffset > lastStart - offset)
 				break;
 			offset += nextOffset;
 		}
@@ -1326,20 +1544,7 @@ public final class MftScanner implements Scanner {
 	}
 
 	/** Flat MFT record: one row in the streamed output of FSCTL_ENUM_USN_DATA. */
-	private static final class MftRecord {
-		final long fileId;
-		final long parentId;
-		final String name;
-		final boolean isDirectory;
-		final boolean isReparse;
-
-		MftRecord(long fileId, long parentId, String name, boolean isDirectory, boolean isReparse) {
-			this.fileId = fileId;
-			this.parentId = parentId;
-			this.name = name;
-			this.isDirectory = isDirectory;
-			this.isReparse = isReparse;
-		}
+	record MftRecord(long fileId, long parentId, String name, boolean isDirectory, boolean isReparse) {
 	}
 
 	/**
