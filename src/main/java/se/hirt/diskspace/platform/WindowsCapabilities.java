@@ -48,6 +48,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileStore;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -152,11 +154,12 @@ public final class WindowsCapabilities {
 	}
 
 	static Capabilities.FileInspector fileInspector() {
-		return new WindowsFileInspector(WindowsCapabilities::readReparseDirectory);
+		return new WindowsFileInspector(WindowsCapabilities::readReparseDirectory, NATIVE_FILES);
 	}
 
 	// ── File inspector ────────────────────────────────────────────────────
 
+	static final int FILE_ATTRIBUTE_DIRECTORY = 0x10;
 	static final int FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
 	/** Junctions and mounted folders (volume mount points) share this tag; only the target tells them apart. */
 	static final int IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003;
@@ -176,6 +179,16 @@ public final class WindowsCapabilities {
 	private static final int FILE_ATTRIBUTE_TAG_INFO = 9;
 	/** {@code CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 42, METHOD_BUFFERED, FILE_ANY_ACCESS)}. */
 	private static final int FSCTL_GET_REPARSE_POINT = 0x000900A8;
+	/** {@code FILE_INFO_BY_HANDLE_CLASS.FileStandardInfo}: returns FILE_STANDARD_INFO. */
+	private static final int FILE_STANDARD_INFO = 1;
+	private static final int FILE_STANDARD_INFO_SIZE = 24;
+	/** {@code FileIdBothDirectoryInfo} and its variant that starts the listing over. */
+	private static final int FILE_ID_BOTH_DIR_INFO = 10;
+	private static final int FILE_ID_BOTH_DIR_RESTART_INFO = 11;
+	private static final int LISTING_BUFFER_SIZE = 64 * 1024;
+	private static final int ERROR_FILE_NOT_FOUND = 2;
+	private static final int ERROR_NO_MORE_FILES = 18;
+	private static final int FILE_LIST_DIRECTORY = 0x0001;
 	private static final int FILE_READ_ATTRIBUTES = 0x0080;
 	private static final int FILE_SHARE_ALL = 0x1 | 0x2 | 0x4; // read, write, delete
 	private static final int OPEN_EXISTING = 3;
@@ -212,9 +225,63 @@ public final class WindowsCapabilities {
 	}
 
 	/**
-	 * The Windows {@link Capabilities.FileInspector}. Listing and single-file inspection are still the portable ones;
-	 * what is Windows-specific is {@link #classifyForPermanentDelete}.
-	 * <p>
+	 * What an opened handle reports for one entry.
+	 *
+	 * @param attributes
+	 * 		its {@code FILE_ATTRIBUTE_*} bits
+	 * @param allocationSize
+	 * 		the bytes it occupies on the volume. Unlike a listing, a handle reports this also for a sparse file and
+	 * 		for one compressed by the Windows Overlay Filter
+	 * @param endOfFile
+	 * 		its length
+	 * @param links
+	 * 		how many names the file has
+	 */
+	record OpenedFile(int attributes, long allocationSize, long endOfFile, int links) {
+	}
+
+	/** Reads listings and single entries from the file system. The seam that lets the inspector run on a JVM. */
+	interface EntryReader {
+		/**
+		 * @return every entry of {@code directory}, as its listing reports them, {@code .} and {@code ..} included
+		 * @throws IOException
+		 * 		if the directory cannot be opened for listing
+		 */
+		List<MftScanner.ListedEntry> list(Path directory) throws IOException;
+
+		/**
+		 * @return what a handle on {@code entry} itself reports, without following it and without reading its data
+		 * @throws IOException
+		 * 		if it cannot be opened or asked
+		 */
+		OpenedFile open(Path entry) throws IOException;
+	}
+
+	/**
+	 * The Windows {@link Capabilities.FileInspector}.
+	 * <h3>Names</h3>
+	 * Win32 drops trailing dots and spaces from the names in a path, so the path of an entry named {@code work.}
+	 * leads to its sibling {@code work}, or nowhere. Whatever sizes are asked for, {@link #listFiles} and
+	 * {@link #inspectFile} throw for a path that holds such a name instead of reporting on the entry it really leads
+	 * to, and a listing leaves out the entries of the directory whose own names do not lead to them
+	 * ({@link MftScanner#childPath}).
+	 * <h3>Sizes</h3>
+	 * A caller that asks for logical sizes gets the portable listing and inspection, behind those two checks: they
+	 * match the scanner that charges lengths, which reads the same JDK attributes. A caller that asks for physical
+	 * sizes has a tree from {@link MftScanner} and gets what that scanner charges:
+	 * <ul>
+	 * <li>{@link #listFiles} returns the files that the directory lists as neither a subdirectory nor a reparse
+	 * point, each with the allocation the listing reports, or with what an opened handle reports where
+	 * {@link MftScanner#listingHidesAllocation} says the listing cannot be taken at its word. A file with several
+	 * names in the directory occupies its space once, and the scanner charges the directory once for it: the first
+	 * of its names in the listing carries the bytes, and the others are listed with 0. A listing does not say whether
+	 * a file has names in other directories, one of which may be the one that was charged for it, so every file is
+	 * {@link Accounting#SHARED_OR_APPROXIMATE}.</li>
+	 * <li>{@link #inspectFile} opens the one file and reports its allocation, as {@link Accounting#PHYSICAL_EXACT} if
+	 * it is an ordinary file with a single name now. That says nothing about the time of the scan: a file that had
+	 * another name then may have been charged to that name's directory, or not at all to this one.</li>
+	 * </ul>
+	 * <h3>Permanent delete</h3>
 	 * An entry whose path holds a name that Win32 would rewrite (see {@link #win32KeepsEveryName}) is refused with
 	 * {@link DeleteClassification#UNKNOWN_BOUNDARY} before anything else is looked at, whatever kind of entry it is:
 	 * the caller's attributes, and the delete it is about to make, belong to another entry.
@@ -238,19 +305,94 @@ public final class WindowsCapabilities {
 	 */
 	static final class WindowsFileInspector implements Capabilities.FileInspector {
 		private final ReparseReader reader;
+		private final EntryReader files;
+		/** Lists and inspects through the JDK, for logical sizes. */
+		private final Capabilities.FileInspector portable;
 
-		WindowsFileInspector(ReparseReader reader) {
+		WindowsFileInspector(ReparseReader reader, EntryReader files) {
+			this(reader, files, DefaultFileInspector.INSTANCE);
+		}
+
+		WindowsFileInspector(ReparseReader reader, EntryReader files, Capabilities.FileInspector portable) {
 			this.reader = Objects.requireNonNull(reader, "reader");
+			this.files = Objects.requireNonNull(files, "files");
+			this.portable = Objects.requireNonNull(portable, "portable");
 		}
 
 		@Override
 		public List<ListedFile> listFiles(Path dir, boolean preferPhysicalSize) throws IOException {
-			return DefaultFileInspector.INSTANCE.listFiles(dir, preferPhysicalSize);
+			List<ListedFile> out = new ArrayList<>();
+			if (dir == null) {
+				return out;
+			}
+			// In either mode, and before anything is listed: Win32 would list another directory for such a path.
+			Path directory = pathThatWin32Keeps(dir);
+			if (!preferPhysicalSize) {
+				for (ListedFile file : portable.listFiles(directory, false)) {
+					// The portable listing reads every entry through its path. For a name that Win32 rewrites it has
+					// read the sibling of that name, if there is one, and reports that file's size as exact.
+					if (MftScanner.childPath(directory, file.name()) != null) {
+						out.add(file);
+					}
+				}
+				return out;
+			}
+			Set<Long> charged = new HashSet<>();
+			for (MftScanner.ListedEntry entry : files.list(directory)) {
+				if ((entry.attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+					continue;
+				}
+				Path file = MftScanner.childPath(directory, entry.name());
+				if (file == null) {
+					continue;
+				}
+				long bytes = 0L;
+				if (isFirstNameOfItsFile(charged, entry.fileId())) {
+					bytes = entry.allocationSize();
+					if (MftScanner.listingHidesAllocation(entry.attributes(), entry.endOfFile(), bytes)) {
+						bytes = allocationOf(file);
+					}
+				}
+				out.add(new ListedFile(entry.name(), bytes, Accounting.SHARED_OR_APPROXIMATE));
+			}
+			return out;
+		}
+
+		/**
+		 * Whether a listing has not come across the file with this ID before, among the entries it kept. An ID of 0 or
+		 * -1 says that the file system has no 64-bit ID for the file: such entries are never taken for two names of
+		 * one file.
+		 */
+		private static boolean isFirstNameOfItsFile(Set<Long> seen, long fileId) {
+			return fileId == 0L || fileId == -1L || seen.add(fileId);
+		}
+
+		/** What an opened handle says {@code file} occupies; 0 if it cannot be asked, as the scanner counts it. */
+		private long allocationOf(Path file) {
+			try {
+				return Math.max(0L, files.open(file).allocationSize());
+			} catch (IOException | RuntimeException e) {
+				LOG.log(Level.FINE, "listFiles: could not ask " + file + " what it occupies", e);
+				return 0L;
+			}
 		}
 
 		@Override
 		public ListedFile inspectFile(Path file, boolean preferPhysicalSize) throws IOException {
-			return DefaultFileInspector.INSTANCE.inspectFile(file, preferPhysicalSize);
+			// In either mode: Win32 would open another entry for a path with a name it rewrites.
+			Path entry = pathThatWin32Keeps(file);
+			if (!preferPhysicalSize) {
+				return portable.inspectFile(entry, false);
+			}
+			OpenedFile opened = files.open(entry);
+			Path fileName = file.getFileName();
+			String label = fileName == null ? file.toString() : fileName.toString();
+			boolean ordinaryFile =
+					(opened.attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
+			Accounting accounting = ordinaryFile && opened.links() == 1
+					? Accounting.PHYSICAL_EXACT
+					: Accounting.SHARED_OR_APPROXIMATE;
+			return new ListedFile(label, opened.allocationSize(), accounting);
 		}
 
 		@Override
@@ -400,6 +542,26 @@ public final class WindowsCapabilities {
 	}
 
 	/**
+	 * {@code path} as an absolute path in which every name is what it says.
+	 *
+	 * @throws IOException
+	 * 		if there is no such path: one of its names is rewritten by Win32 (see {@link #win32KeepsEveryName}), so
+	 * 		the JDK, which deletes and lists through Win32, would reach another entry by it
+	 */
+	static Path pathThatWin32Keeps(Path path) throws IOException {
+		Path absolute;
+		try {
+			absolute = path.toAbsolutePath().normalize();
+		} catch (RuntimeException | IOError e) {
+			throw new IOException("No absolute path for " + path, e);
+		}
+		if (!win32KeepsEveryName(absolute)) {
+			throw new IOException(path + " holds a name that ends in a dot or a space, which Win32 would rewrite");
+		}
+		return absolute;
+	}
+
+	/**
 	 * {@code absolutePath} in the form that Win32 passes to the file system as it is: no 260-character limit and no
 	 * rewriting of names that end in a dot or a space. The path must be absolute and free of {@code .} and {@code ..}.
 	 */
@@ -464,7 +626,114 @@ public final class WindowsCapabilities {
 		}
 	}
 
-	// Each of the four below makes one blocking call and nothing else; see Win32.Blocking.
+	/** The production {@link EntryReader}. Both of its paths are absolute, normalized and free of rewritten names. */
+	private static final EntryReader NATIVE_FILES = new EntryReader() {
+		@Override
+		public List<MftScanner.ListedEntry> list(Path directory) throws IOException {
+			return listDirectory(directory);
+		}
+
+		@Override
+		public OpenedFile open(Path entry) throws IOException {
+			return openEntry(entry);
+		}
+	};
+
+	/**
+	 * Lists {@code directory} the way {@link MftScanner} lists one for its sizes: one call per buffer of entries, each
+	 * with its name, its attributes and both of its sizes. A junction or a symbolic link is followed, as the JDK does
+	 * when it lists a path.
+	 */
+	private static List<MftScanner.ListedEntry> listDirectory(Path directory) throws IOException {
+		CCharPointer path = Win32.allocWideString(extendedLengthPath(directory.toString()));
+		try {
+			Pointer buffer = UnmanagedMemory.malloc(LISTING_BUFFER_SIZE);
+			try {
+				Win32.HANDLE handle = openForListing(path);
+				if (handle.isNull() || handle.equal(Win32.invalidHandleValue())) {
+					throw new IOException("Cannot open " + directory + " for listing");
+				}
+				try {
+					ByteBuffer view = CTypeConversion.asByteBuffer(buffer, LISTING_BUFFER_SIZE)
+							.order(ByteOrder.LITTLE_ENDIAN);
+					List<MftScanner.ListedEntry> entries = new ArrayList<>();
+					int informationClass = FILE_ID_BOTH_DIR_RESTART_INFO;
+					while (true) {
+						if (queryDirectory(handle, informationClass, buffer) == 0) {
+							// Why it failed is not known yet (see Win32.Blocking), so the request is made once more
+							// through the binding that leaves the last-error value alone. At the end of the listing,
+							// which is the usual reason, it fails again at once; if it succeeds instead, it has
+							// returned the entries that the first attempt did not.
+							if (Win32.GetFileInformationByHandleEx(handle, informationClass, buffer,
+									LISTING_BUFFER_SIZE) == 0) {
+								int error = Win32.GetLastError();
+								// No more entries; or none at all, which only the root of an empty volume has.
+								if (error == ERROR_NO_MORE_FILES || error == ERROR_FILE_NOT_FOUND) {
+									return entries;
+								}
+								// A listing that stops short must not pass for a complete one.
+								throw new IOException("Cannot list " + directory + " (error " + error + ")");
+							}
+						}
+						informationClass = FILE_ID_BOTH_DIR_INFO;
+						MftScanner.readDirEntries(view, entries::add);
+					}
+				} finally {
+					close(handle);
+				}
+			} finally {
+				UnmanagedMemory.free(buffer);
+			}
+		} finally {
+			UnmanagedMemory.free(path);
+		}
+	}
+
+	/** Opens {@code entry} itself, for nothing but its attributes, and reads its sizes and its number of names. */
+	private static OpenedFile openEntry(Path entry) throws IOException {
+		CCharPointer path = Win32.allocWideString(extendedLengthPath(entry.toString()));
+		try {
+			// One allocation for both answers: FILE_STANDARD_INFO, then FILE_ATTRIBUTE_TAG_INFO.
+			Pointer buffer = UnmanagedMemory.malloc(FILE_STANDARD_INFO_SIZE + 8);
+			try {
+				Win32.HANDLE handle = openItself(path);
+				if (handle.isNull() || handle.equal(Win32.invalidHandleValue())) {
+					throw new IOException("Cannot open " + entry);
+				}
+				try {
+					Pointer tagInfo = buffer.add(FILE_STANDARD_INFO_SIZE);
+					if (queryStandardInfo(handle, buffer) == 0 || queryAttributeTag(handle, tagInfo) == 0) {
+						throw new IOException("Cannot read the sizes of " + entry);
+					}
+					// FILE_STANDARD_INFO: LARGE_INTEGER AllocationSize, LARGE_INTEGER EndOfFile, DWORD NumberOfLinks.
+					return new OpenedFile(tagInfo.readInt(0), buffer.readLong(0), buffer.readLong(8),
+							buffer.readInt(16));
+				} finally {
+					close(handle);
+				}
+			} finally {
+				UnmanagedMemory.free(buffer);
+			}
+		} finally {
+			UnmanagedMemory.free(path);
+		}
+	}
+
+	// Each of the seven below makes one blocking call and nothing else; see Win32.Blocking.
+
+	private static Win32.HANDLE openForListing(CCharPointer path) {
+		return Win32.Blocking.CreateFileW(path, FILE_LIST_DIRECTORY, FILE_SHARE_ALL, WordFactory.nullPointer(),
+				OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, Win32.nullHandle());
+	}
+
+	private static int queryDirectory(Win32.HANDLE handle, int informationClass, Pointer buffer) {
+		return Win32.Blocking.GetFileInformationByHandleEx(handle, informationClass, buffer, LISTING_BUFFER_SIZE);
+	}
+
+	private static int queryStandardInfo(Win32.HANDLE handle, Pointer buffer) {
+		return Win32.Blocking.GetFileInformationByHandleEx(handle, FILE_STANDARD_INFO, buffer,
+				FILE_STANDARD_INFO_SIZE);
+	}
 
 	private static Win32.HANDLE openItself(CCharPointer path) {
 		return Win32.Blocking.CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, WordFactory.nullPointer(),

@@ -45,7 +45,6 @@ import se.hirt.diskspace.scan.Win32.HANDLE;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -59,6 +58,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -67,6 +67,14 @@ import java.util.logging.Logger;
  * (parent/child structure + names + attributes — no sizes), builds the {@link DirectoryNode} tree on the fly with
  * deferred orphan linking, and looks up file sizes in parallel via {@code OpenFileById} +
  * {@code GetFileInformationByHandleEx}.
+ * <p>A file is charged the bytes it occupies on the volume ({@link #usesPhysicalSize()}), taken from the
+ * {@code AllocationSize} of its entry in its directory's listing. That is the compressed size of an NTFS-compressed
+ * file and nothing for a file that holds no data yet. Two kinds of file are listed with no allocation although they
+ * have one: a sparse file that holds data, and a file compressed by the Windows Overlay Filter (WOF, used by
+ * CompactOS and by installers), whose data sits in a stream the listing does not count. Those are opened by file ID
+ * and asked directly; see {@link #listingHidesAllocation}. Not counted: alternate data streams, and the difference
+ * for a file whose directory entry is out of date because it is being written, or was last written through another
+ * of its hard links.
  * <p>Why USN over {@code FSCTL_QUERY_FILE_LAYOUT}: the latter returned
  * {@code ERROR_INVALID_FUNCTION} on the target NTFS volumes under all three published IOCTL variants (228/NEITHER,
  * 228/BUFFERED, 219/BUFFERED) despite the diagnostic {@code FSCTL_GET_NTFS_VOLUME_DATA} working on the same handle. USN
@@ -128,6 +136,12 @@ public final class MftScanner implements Scanner {
 	// Win32 file attribute bits we care about
 	private static final int FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
 	private static final int FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+	/**
+	 * Attributes of a file whose data is not on this volume, or not all of it: opening or reading it can make a sync
+	 * provider or a storage manager fetch it. {@code FILE_ATTRIBUTE_OFFLINE}, {@code FILE_ATTRIBUTE_RECALL_ON_OPEN}
+	 * and {@code FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS}.
+	 */
+	static final int FILE_ATTRIBUTES_RECALL = 0x00001000 | 0x00040000 | 0x00400000;
 
 	// GetLastError values
 	private static final int ERROR_HANDLE_EOF = 38;
@@ -144,6 +158,10 @@ public final class MftScanner implements Scanner {
 	 * {@code FILE_READ_DATA} but with directory semantics.
 	 */
 	private static final int FILE_LIST_DIRECTORY = 0x00000001;
+	/** Enough to ask an opened file for its sizes; reads no data. */
+	private static final int FILE_READ_ATTRIBUTES = 0x00000080;
+	/** Opens a reparse point itself instead of what it leads to. */
+	private static final int FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
 
 	/**
 	 * Output buffer size for each {@code FSCTL_ENUM_USN_DATA} call. 4 MB amortises the per-ioctl round-trip cost across
@@ -173,11 +191,14 @@ public final class MftScanner implements Scanner {
 	 * Pre-allocated unmanaged scratch for a single size-lookup task: a 24-byte FILE_ID_DESCRIPTOR plus a 64 KB
 	 * bulk-directory-info buffer. One ScratchSet is created per worker when the volume is opened, borrowed from
 	 * {@link NativeVolume#scratchPool} for the duration of each {@link NativeVolume#lookupDirectorySizes} call, and
-	 * returned. Total native footprint per scan is bounded at {@code SIZE_WORKER_THREADS * (24 + 64 KB)} regardless of
+	 * returned. Total native footprint per scan is bounded at {@code SIZE_WORKER_THREADS * (48 + 64 KB)} regardless of
 	 * how many directories the volume contains.
 	 */
 	private static final class ScratchSet implements AutoCloseable {
+		/** A FILE_ID_DESCRIPTOR, for opening a directory or a file by its ID. */
 		final Pointer descriptor;
+		/** A FILE_STANDARD_INFO. Part of the same allocation as {@link #descriptor}. */
+		final Pointer fileInfo;
 		final Pointer dirBuffer;
 		/** {@link #dirBuffer} as the parsers read it; see {@link MftScanner#consumeDirEntries}. */
 		final ByteBuffer dirView;
@@ -185,7 +206,7 @@ public final class MftScanner implements Scanner {
 		ScratchSet() {
 			// A constructor that throws leaves nobody holding the object, so nobody would call close(): whatever
 			// was allocated by then has to be freed here.
-			Pointer d = UnmanagedMemory.malloc(24);
+			Pointer d = UnmanagedMemory.malloc(24 + FILE_STANDARD_INFO_SIZE);
 			Pointer b = WordFactory.nullPointer();
 			ByteBuffer view;
 			try {
@@ -198,6 +219,7 @@ public final class MftScanner implements Scanner {
 				throw e;
 			}
 			this.descriptor = d;
+			this.fileInfo = d.add(24);
 			this.dirBuffer = b;
 			this.dirView = view;
 		}
@@ -210,7 +232,11 @@ public final class MftScanner implements Scanner {
 	}
 
 	// FileInformationClass values for GetFileInformationByHandleEx
-	/** {@code FileIdBothDirectoryInfo} — returns FILE_ID_BOTH_DIR_INFO entries with FileId + EndOfFile. */
+	/** {@code FileStandardInfo}: returns FILE_STANDARD_INFO, which begins with the file's AllocationSize. */
+	private static final int FILE_STANDARD_INFO = 1;
+	/** {@code sizeof(FILE_STANDARD_INFO)}; as it happens, also {@code sizeof(FILE_ID_DESCRIPTOR)}. */
+	private static final int FILE_STANDARD_INFO_SIZE = 24;
+	/** {@code FileIdBothDirectoryInfo}: returns FILE_ID_BOTH_DIR_INFO entries with FileId and both sizes. */
 	private static final int FILE_ID_BOTH_DIR_INFO = 10;
 	/** {@code FileIdBothDirectoryRestartInfo} — same as above but resets the enumeration cursor. */
 	private static final int FILE_ID_BOTH_DIR_RESTART_INFO = 11;
@@ -674,6 +700,12 @@ public final class MftScanner implements Scanner {
 		coord.start();
 	}
 
+	/** True: a file is charged what it occupies on the volume, not its length. See the class description. */
+	@Override
+	public boolean usesPhysicalSize() {
+		return true;
+	}
+
 	@Override
 	public Scanner.HubState hubState() {
 		Phase p = phase;
@@ -1040,8 +1072,12 @@ public final class MftScanner implements Scanner {
 	static void handleRecord(MftRecord rec, BuildState state) {
 		if (rec.name() == null || rec.name().isEmpty())
 			return;
-		// Skip reparse points (junctions, symlinks) to avoid double-counting under multiple paths.
-		if (rec.isReparse())
+		// A directory with a reparse point is a junction, a symbolic link or a placeholder: left out, with what lies
+		// below it, to avoid counting the same files under several paths. A file with one is kept and left to the
+		// size lookup, which leaves out every file that its directory lists as a reparse point. What remains are
+		// the files whose reparse point Windows keeps to itself: those compressed by the Windows Overlay Filter
+		// carry one in this enumeration and nowhere else.
+		if (rec.isReparse() && rec.isDirectory())
 			return;
 		if (rec.fileId() == ROOT_FILE_ID)
 			return; // root pre-registered
@@ -1074,7 +1110,7 @@ public final class MftScanner implements Scanner {
 	 * A directory without a path keeps its place in the tree, and its sizes, which are looked up by file ID. It cannot
 	 * be listed or staged, and nothing below it has a path either.
 	 */
-	static Path childPath(Path parent, String name) {
+	public static Path childPath(Path parent, String name) {
 		if (parent == null || name.endsWith(".") || name.endsWith(" "))
 			return null;
 		try {
@@ -1137,8 +1173,9 @@ public final class MftScanner implements Scanner {
 		long nextFileReference();
 
 		/**
-		 * Lists directory {@code directoryId} and reports the size of each entry whose file ID is a key of
-		 * {@code wantedById}, once per file. A directory that cannot be opened reports nothing.
+		 * Lists directory {@code directoryId} and reports the size on disk of each file whose file ID is a key of
+		 * {@code wantedById}, once per file. A directory that cannot be opened reports nothing, and neither does an
+		 * entry that the directory lists as a subdirectory or as a reparse point.
 		 * <p>
 		 * The map is used up: an implementation may remove what it has reported, so pass one that is not needed
 		 * afterwards.
@@ -1160,7 +1197,18 @@ public final class MftScanner implements Scanner {
 
 	@FunctionalInterface
 	interface SizeSink {
+		/**
+		 * @param size
+		 * 		the bytes {@code file} occupies on the volume
+		 */
 		void fileSize(MftRecord file, long size);
+	}
+
+	/** Asks an opened file what its directory's listing does not say; see {@link #listingHidesAllocation}. */
+	@FunctionalInterface
+	interface AllocationProbe {
+		/** @return the bytes the file with this ID occupies on the volume, or -1 if it cannot be asked */
+		long allocatedBytes(long fileId);
 	}
 
 	/**
@@ -1184,6 +1232,9 @@ public final class MftScanner implements Scanner {
 		private long nextFileReference;
 		private long chunkCount;
 		private boolean closed;
+		/** Files that were opened because their directory listed them with no allocation, and those that failed. */
+		private final LongAdder allocationProbes = new LongAdder();
+		private final LongAdder allocationProbeFailures = new LongAdder();
 
 		/**
 		 * Opens the NTFS volume that {@code rootPath} is the root directory of. Repeats what
@@ -1311,8 +1362,15 @@ public final class MftScanner implements Scanner {
 				return false;
 			CIntPointer bytesReturned = StackValueAlloc.intPtr();
 			long ioctlStart = System.nanoTime();
-			int ok = Win32.DeviceIoControl(handle, FSCTL_ENUM_USN_DATA, enumIn, MFT_ENUM_DATA_SIZE, enumOut,
-					OUTPUT_BUFFER_SIZE, bytesReturned, WordFactory.nullPointer());
+			int ok = enumerateRecords(handle, enumIn, enumOut, bytesReturned);
+			if (ok == 0) {
+				// Why it failed is not known yet: the way back from a blocking call can replace the last-error value.
+				// So the request is made once more through the binding that leaves the value alone. It reads from
+				// the position the input names, so repeating it changes nothing, and at the end of the MFT, which is
+				// the usual reason, it returns at once.
+				ok = Win32.DeviceIoControl(handle, FSCTL_ENUM_USN_DATA, enumIn, MFT_ENUM_DATA_SIZE, enumOut,
+						OUTPUT_BUFFER_SIZE, bytesReturned, WordFactory.nullPointer());
+			}
 			long ioctlMs = (System.nanoTime() - ioctlStart) / 1_000_000L;
 			if (ok == 0) {
 				int err = Win32.GetLastError();
@@ -1346,8 +1404,9 @@ public final class MftScanner implements Scanner {
 
 		/**
 		 * Opens directory {@code directoryId} by file ID, with the volume handle as the hint for which volume, and
-		 * lists it via {@code FileIdBothDirectoryInfo}, which returns the file ID and the size of every child in one
-		 * syscall per buffer. Does no allocation of its own: the buffers come from the scratch pool.
+		 * lists it via {@code FileIdBothDirectoryInfo}, which returns the file ID and the sizes of every child in one
+		 * syscall per buffer. A file that the listing shows with no allocation although it has a size is opened by
+		 * its ID and asked. Does no allocation of its own: the buffers come from the scratch pool.
 		 */
 		@Override
 		public void lookupDirectorySizes(long directoryId, Map<Long, MftRecord> wantedById, SizeSink sink) {
@@ -1371,29 +1430,57 @@ public final class MftScanner implements Scanner {
 				// FILE_LIST_DIRECTORY is required for GetFileInformationByHandleEx to enumerate
 				// the directory's children — opening with 0 access succeeds but the subsequent
 				// directory-info query silently returns false.
-				HANDLE dirHandle = Win32.OpenFileById(handle, desc, FILE_LIST_DIRECTORY,
-						FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, WordFactory.nullPointer(),
-						FILE_FLAG_BACKUP_SEMANTICS);
+				HANDLE dirHandle = openById(handle, desc, FILE_LIST_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS);
 				if (dirHandle.isNull() || dirHandle.equal(Win32.invalidHandleValue()))
 					return;
+				// The descriptor is free again once the directory is open, so the probe can use it for files.
+				AllocationProbe probe = fileId -> allocatedBytes(fileId, scratch);
 				try {
 					boolean restart = true;
 					// Polled between buffers so that a cancelled scan lets go of a large directory after the call in
 					// flight: the coordinator cannot release the volume until this worker is done with it.
 					while (!cancelled.getAsBoolean()) {
-						int ok = Win32.GetFileInformationByHandleEx(dirHandle,
-								restart ? FILE_ID_BOTH_DIR_RESTART_INFO : FILE_ID_BOTH_DIR_INFO, scratch.dirBuffer,
-								SCRATCH_DIR_BUFFER_SIZE);
+						int ok = queryByHandle(dirHandle, restart ? FILE_ID_BOTH_DIR_RESTART_INFO : FILE_ID_BOTH_DIR_INFO,
+								scratch.dirBuffer, SCRATCH_DIR_BUFFER_SIZE);
 						restart = false;
 						if (ok == 0)
 							break; // ERROR_NO_MORE_FILES is the normal exit
-						consumeDirEntries(scratch.dirView, wantedById, sink);
+						consumeDirEntries(scratch.dirView, wantedById, probe, sink);
 					}
 				} finally {
-					Win32.CloseHandle(dirHandle);
+					closeHandle(dirHandle);
 				}
 			} finally {
 				scratchPool.offer(scratch);
+			}
+		}
+
+		/**
+		 * The production {@link AllocationProbe}: opens the file itself by its ID, for its attributes only, and reads
+		 * the AllocationSize from the handle. For a file compressed by the Windows Overlay Filter that is the size of
+		 * its compressed data, and for a sparse file the size of the ranges that hold data.
+		 */
+		private long allocatedBytes(long fileId, ScratchSet scratch) {
+			allocationProbes.increment();
+			Pointer desc = scratch.descriptor;
+			desc.writeInt(0, 24);
+			desc.writeInt(4, FILE_ID_TYPE);
+			desc.writeLong(8, fileId);
+			HANDLE file = openById(handle, desc, FILE_READ_ATTRIBUTES,
+					FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+			if (file.isNull() || file.equal(Win32.invalidHandleValue())) {
+				allocationProbeFailures.increment();
+				return -1L;
+			}
+			try {
+				// FILE_STANDARD_INFO begins with LARGE_INTEGER AllocationSize.
+				if (queryByHandle(file, FILE_STANDARD_INFO, scratch.fileInfo, FILE_STANDARD_INFO_SIZE) == 0) {
+					allocationProbeFailures.increment();
+					return -1L;
+				}
+				return scratch.fileInfo.readLong(0);
+			} finally {
+				closeHandle(file);
 			}
 		}
 
@@ -1423,6 +1510,30 @@ public final class MftScanner implements Scanner {
 			closed = true;
 			releaseBuffers();
 			Win32.CloseHandle(handle);
+			LOG.fine(() -> "size lookups opened " + allocationProbes.sum()
+					+ " files whose directory listed them with no allocation; " + allocationProbeFailures.sum()
+					+ " of them could not be asked and count as 0 bytes");
+		}
+
+		// Each of the four below makes one call that can block on a slow or sleeping disk, and nothing else; see
+		// Win32.Blocking. None of their callers reads the last-error value afterwards.
+
+		private static int enumerateRecords(HANDLE volume, Pointer in, Pointer out, CIntPointer bytesReturned) {
+			return Win32.Blocking.DeviceIoControl(volume, FSCTL_ENUM_USN_DATA, in, MFT_ENUM_DATA_SIZE, out,
+					OUTPUT_BUFFER_SIZE, bytesReturned, WordFactory.nullPointer());
+		}
+
+		private static HANDLE openById(HANDLE volume, Pointer descriptor, int access, int flags) {
+			return Win32.Blocking.OpenFileById(volume, descriptor, access,
+					FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, WordFactory.nullPointer(), flags);
+		}
+
+		private static int queryByHandle(HANDLE file, int informationClass, Pointer buffer, int size) {
+			return Win32.Blocking.GetFileInformationByHandleEx(file, informationClass, buffer, size);
+		}
+
+		private static int closeHandle(HANDLE file) {
+			return Win32.Blocking.CloseHandle(file);
 		}
 	}
 
@@ -1495,11 +1606,8 @@ public final class MftScanner implements Scanner {
 		int nameOffset = out.getShort(offset + 58) & 0xFFFF;
 
 		String name = null;
-		if (nameLenBytes > 0 && nameOffset >= USN_RECORD_V2_HEADER_SIZE && nameOffset + nameLenBytes <= recordLength) {
-			byte[] nameBytes = new byte[nameLenBytes];
-			out.get(offset + nameOffset, nameBytes, 0, nameLenBytes);
-			name = new String(nameBytes, StandardCharsets.UTF_16LE);
-		}
+		if (nameLenBytes > 0 && nameOffset >= USN_RECORD_V2_HEADER_SIZE && nameOffset + nameLenBytes <= recordLength)
+			name = utf16(out, offset + nameOffset, nameLenBytes);
 
 		boolean isDirectory = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
 		boolean isReparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
@@ -1507,8 +1615,11 @@ public final class MftScanner implements Scanner {
 	}
 
 	/**
-	 * Walks a chained sequence of {@code FILE_ID_BOTH_DIR_INFO} records in {@code buf}, and for any entry whose FileId
-	 * is in {@code wantedById} reports the entry's EndOfFile size to {@code sink} and takes the FileId out of the map.
+	 * Walks a chained sequence of {@code FILE_ID_BOTH_DIR_INFO} records in {@code buf}, and for any file whose FileId
+	 * is in {@code wantedById} reports the bytes it occupies on the volume to {@code sink} and takes the FileId out of
+	 * the map. That is the entry's AllocationSize, unless {@link #listingHidesAllocation} says the listing cannot be
+	 * taken at its word: then {@code probe} is asked, and a file it cannot answer for counts as 0 bytes.
+	 * <p>
 	 * A file with several hard links in the directory is listed once per link, with the same FileId each time; it is
 	 * reported for the first, also when the others arrive in a later buffer of the same listing.
 	 * <pre>
@@ -1519,8 +1630,8 @@ public final class MftScanner implements Scanner {
 	 *     +16  LARGE_INTEGER LastAccessTime
 	 *     +24  LARGE_INTEGER LastWriteTime
 	 *     +32  LARGE_INTEGER ChangeTime
-	 *     +40  LARGE_INTEGER EndOfFile          ← what we want
-	 *     +48  LARGE_INTEGER AllocationSize
+	 *     +40  LARGE_INTEGER EndOfFile
+	 *     +48  LARGE_INTEGER AllocationSize     ← what we want
 	 *     +56  DWORD FileAttributes
 	 *     +60  DWORD FileNameLength
 	 *     +64  DWORD EaSize
@@ -1531,20 +1642,73 @@ public final class MftScanner implements Scanner {
 	 *     +104 WCHAR FileName[FileNameLength/2]
 	 * </pre>
 	 */
-	static void consumeDirEntries(ByteBuffer buf, Map<Long, MftRecord> wantedById, SizeSink sink) {
+	static void consumeDirEntries(
+			ByteBuffer buf, Map<Long, MftRecord> wantedById, AllocationProbe probe, SizeSink sink) {
+		walkDirEntries(buf, offset -> {
+			int attrs = buf.getInt(offset + 56);
+			// Skip subdirectories and reparse points — we only want files here.
+			if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+				return;
+			long fileId = buf.getLong(offset + 96);
+			MftRecord rec = wantedById.remove(fileId);
+			if (rec == null)
+				return;
+			long allocated = buf.getLong(offset + 48);
+			if (listingHidesAllocation(attrs, buf.getLong(offset + 40), allocated))
+				allocated = Math.max(0L, probe.allocatedBytes(fileId));
+			sink.fileSize(rec, allocated);
+		});
+	}
+
+	/**
+	 * One entry of a directory listing, name included; see {@link #readDirEntries}.
+	 *
+	 * @param fileId
+	 * 		the 64-bit ID of the file the name belongs to: the same for every name of one file. 0 or -1 where the
+	 * 		file system has no such ID
+	 * @param attributes
+	 * 		its {@code FILE_ATTRIBUTE_*} bits
+	 * @param endOfFile
+	 * 		its length
+	 * @param allocationSize
+	 * 		what the listing says it occupies on the volume; see {@link #listingHidesAllocation}
+	 */
+	public record ListedEntry(String name, long fileId, int attributes, long endOfFile, long allocationSize) {
+	}
+
+	/**
+	 * Passes every entry of the {@code FILE_ID_BOTH_DIR_INFO} sequence in {@code buf} to {@code sink}, whatever it is,
+	 * {@code .} and {@code ..} included. An entry whose name does not lie inside the buffer is left out. For the file
+	 * inspector, which lists a directory for the UI; the scanner itself uses {@link #consumeDirEntries}, which builds
+	 * no names.
+	 */
+	public static void readDirEntries(ByteBuffer buf, Consumer<ListedEntry> sink) {
+		walkDirEntries(buf, offset -> {
+			int nameBytes = buf.getInt(offset + 60);
+			if (nameBytes < 0 || (nameBytes & 1) != 0 || nameBytes > buf.limit() - offset - DIR_INFO_FIXED_SIZE)
+				return;
+			sink.accept(new ListedEntry(utf16(buf, offset + DIR_INFO_FIXED_SIZE, nameBytes), buf.getLong(offset + 96),
+					buf.getInt(offset + 56), buf.getLong(offset + 40), buf.getLong(offset + 48)));
+		});
+	}
+
+	@FunctionalInterface
+	interface DirEntryVisitor {
+		void entryAt(int offset);
+	}
+
+	/**
+	 * Calls {@code visitor} with the offset of each {@code FILE_ID_BOTH_DIR_INFO} in {@code buf}, following the
+	 * entries' links for as long as they stay inside the buffer. The fixed part of an entry the visitor is given lies
+	 * inside the buffer; its name need not.
+	 */
+	static void walkDirEntries(ByteBuffer buf, DirEntryVisitor visitor) {
 		// The last offset at which the fixed part of an entry still fits; nothing valid can start beyond it.
 		int lastStart = buf.limit() - DIR_INFO_FIXED_SIZE;
 		int offset = 0;
 		while (offset <= lastStart) {
 			int nextOffset = buf.getInt(offset);
-			int attrs = buf.getInt(offset + 56);
-			// Skip subdirectories and reparse points — we only want files here.
-			if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
-				long fileId = buf.getLong(offset + 96);
-				MftRecord rec = wantedById.remove(fileId);
-				if (rec != null)
-					sink.fileSize(rec, buf.getLong(offset + 40));
-			}
+			visitor.entryAt(offset);
 			// 0 marks the last entry. Any other link has to lead past the fixed part of this entry and leave room
 			// for the fixed part of the next; one that does not is not a link, and it is checked against the room
 			// that is left instead of being added first, because a large enough value wraps the sum around to a
@@ -1553,6 +1717,31 @@ public final class MftScanner implements Scanner {
 				break;
 			offset += nextOffset;
 		}
+	}
+
+	/**
+	 * The name of {@code byteLength} bytes at {@code offset}, one {@code char} per UTF-16 code unit. NTFS does not
+	 * require a name to be valid UTF-16, and a decoder would replace what is not: the result would be another name,
+	 * which no longer leads to the entry.
+	 */
+	private static String utf16(ByteBuffer buf, int offset, int byteLength) {
+		char[] chars = new char[byteLength / 2];
+		for (int i = 0; i < chars.length; i++)
+			chars[i] = buf.getChar(offset + 2 * i);
+		return new String(chars);
+	}
+
+	/**
+	 * Whether a directory entry that says a file occupies nothing may be wrong about it, so that the file has to be
+	 * opened and asked: it has a size, and none of the {@link #FILE_ATTRIBUTES_RECALL} attributes.
+	 * <p>
+	 * A listing reports the allocation of a file's unnamed data stream as the directory entry recorded it. That is 0
+	 * for a file compressed by the Windows Overlay Filter, whose data sits in another stream, and it was 0 for every
+	 * sparse file measured, whatever it held. A file with one of the recall attributes is not opened: its data is
+	 * elsewhere, which makes 0 the likely truth, and opening it can make its provider fetch it.
+	 */
+	public static boolean listingHidesAllocation(int attributes, long endOfFile, long allocationSize) {
+		return allocationSize == 0L && endOfFile > 0L && (attributes & FILE_ATTRIBUTES_RECALL) == 0;
 	}
 
 	// ── Helpers ──────────────────────────────────────────────────────────

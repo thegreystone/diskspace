@@ -33,11 +33,15 @@ import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
+import se.hirt.diskspace.platform.Capabilities.FileInspector.Accounting;
 import se.hirt.diskspace.platform.Capabilities.FileInspector.DeleteClassification;
 import se.hirt.diskspace.platform.Capabilities.FileInspector.ListedFile;
+import se.hirt.diskspace.platform.WindowsCapabilities.EntryReader;
+import se.hirt.diskspace.platform.WindowsCapabilities.OpenedFile;
 import se.hirt.diskspace.platform.WindowsCapabilities.ReparseDirectory;
 import se.hirt.diskspace.platform.WindowsCapabilities.ReparseReader;
 import se.hirt.diskspace.platform.WindowsCapabilities.WindowsFileInspector;
+import se.hirt.diskspace.scan.MftScanner.ListedEntry;
 
 import java.io.IOError;
 import java.io.IOException;
@@ -52,13 +56,17 @@ import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static se.hirt.diskspace.platform.WindowsCapabilities.IO_REPARSE_TAG_CLOUD;
@@ -74,6 +82,9 @@ import static se.hirt.diskspace.platform.WindowsCapabilities.IO_REPARSE_TAG_SYML
 class WindowsFileInspectorTest {
 
 	private static final int FILE_ATTRIBUTE_DIRECTORY = 0x10;
+	private static final int FILE_ATTRIBUTE_ARCHIVE = 0x20;
+	private static final int FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+	private static final int FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x400000;
 	private static final int REPARSE_DIRECTORY =
 			FILE_ATTRIBUTE_DIRECTORY | WindowsCapabilities.FILE_ATTRIBUTE_REPARSE_POINT;
 	private static final String VOLUME = "\\??\\Volume{01234567-89ab-cdef-0123-456789abcdef}";
@@ -269,7 +280,7 @@ class WindowsFileInspectorTest {
 	void ordinaryFilesAndDirectoriesAreDecidedWithoutAskingTheFileSystem() throws IOException {
 		Path directory = Files.createDirectory(tempDir.resolve("plain"));
 		Path file = Files.writeString(directory.resolve("a.txt"), "a");
-		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED);
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED);
 
 		assertEquals(DeleteClassification.OWNED_ENTRY, classify(inspector, directory, read(directory)));
 		assertEquals(DeleteClassification.OWNED_ENTRY, classify(inspector, file, read(file)));
@@ -277,7 +288,7 @@ class WindowsFileInspectorTest {
 
 	@Test
 	void symbolicLinkIsUnlinkedWithoutAskingTheFileSystem() throws IOException {
-		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED);
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED);
 		Path link = tempDir.resolve("link");
 
 		assertEquals(DeleteClassification.REDIRECTING_LINK,
@@ -287,7 +298,7 @@ class WindowsFileInspectorTest {
 	@Test
 	void fileWithAReparsePointIsAnOrdinaryEntry() throws IOException {
 		// An app execution alias or an exposed cloud placeholder file: unlinking it cannot recurse anywhere.
-		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED);
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED);
 		Path alias = tempDir.resolve("alias.exe");
 
 		assertEquals(DeleteClassification.OWNED_ENTRY,
@@ -300,7 +311,7 @@ class WindowsFileInspectorTest {
 		FakeAttributes reparseDirectory = new FakeAttributes(true, false, true);
 		List<Path> asked = new ArrayList<>();
 		ReparseDirectory[] answer = new ReparseDirectory[1];
-		WindowsFileInspector inspector = new WindowsFileInspector(directory -> {
+		WindowsFileInspector inspector = inspectorWith(directory -> {
 			asked.add(directory);
 			return answer[0];
 		});
@@ -325,16 +336,16 @@ class WindowsFileInspectorTest {
 		Path entry = tempDir.resolve("reparse");
 		FakeAttributes reparseDirectory = new FakeAttributes(true, false, true);
 
-		WindowsFileInspector unreadable = new WindowsFileInspector(directory -> null);
+		WindowsFileInspector unreadable = inspectorWith(directory -> null);
 		assertEquals(DeleteClassification.UNKNOWN_BOUNDARY, classify(unreadable, entry, reparseDirectory));
 
-		WindowsFileInspector failing = new WindowsFileInspector(directory -> {
+		WindowsFileInspector failing = inspectorWith(directory -> {
 			throw new IllegalStateException("simulated failure");
 		});
 		assertEquals(DeleteClassification.UNKNOWN_BOUNDARY, classify(failing, entry, reparseDirectory));
 
 		// What the JDK throws on Windows when a path cannot be made absolute.
-		WindowsFileInspector unusablePath = new WindowsFileInspector(directory -> {
+		WindowsFileInspector unusablePath = inspectorWith(directory -> {
 			throw new IOError(new IOException("simulated failure"));
 		});
 		assertEquals(DeleteClassification.UNKNOWN_BOUNDARY, classify(unusablePath, entry, reparseDirectory));
@@ -342,7 +353,7 @@ class WindowsFileInspectorTest {
 
 	@Test
 	void entryWhoseAbsolutePathCannotBeBuiltIsRefused() throws IOException {
-		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED);
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED);
 		FakeAttributes directory = new FakeAttributes(true, false, false);
 
 		Path rejects = pathThatFailsWith(new IllegalStateException("simulated failure"));
@@ -360,7 +371,7 @@ class WindowsFileInspectorTest {
 	@Test
 	void entryWithANameWin32RewritesIsRefusedWhateverItIs() throws IOException {
 		// Asked for "work.", the JDK reads the attributes of the sibling "work" and would delete that one.
-		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED);
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED);
 		DeleteClassification refused = DeleteClassification.UNKNOWN_BOUNDARY;
 		List<FakeAttributes> kinds = List.of(
 				new FakeAttributes(true, false, false),   // ordinary directory
@@ -379,7 +390,7 @@ class WindowsFileInspectorTest {
 
 	@Test
 	void nameThatWin32RewritesIsRefusedEvenIfTheMountTableListsIt() throws IOException {
-		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED);
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED);
 		Path entry = tempDir.resolve("work.");
 
 		DeleteClassification classification = inspector.classifyForPermanentDelete(entry, Files.getFileStore(tempDir),
@@ -391,7 +402,7 @@ class WindowsFileInspectorTest {
 	@Test
 	void entryInTheMountTableIsRefused() throws IOException {
 		Path directory = Files.createDirectory(tempDir.resolve("mounted"));
-		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED);
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED);
 		FileStore store = Files.getFileStore(tempDir);
 
 		DeleteClassification classification = inspector.classifyForPermanentDelete(directory, store, -1L,
@@ -405,7 +416,7 @@ class WindowsFileInspectorTest {
 		Path directory = Files.createDirectory(tempDir.resolve("plain"));
 		BasicFileAttributes attrs = read(directory);
 		FileStore store = Files.getFileStore(tempDir);
-		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED);
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED);
 		DeleteClassification refused = DeleteClassification.UNKNOWN_BOUNDARY;
 
 		assertEquals(refused, inspector.classifyForPermanentDelete(null, store, -1L, Set.of(), directory, attrs));
@@ -416,9 +427,85 @@ class WindowsFileInspectorTest {
 	}
 
 	@Test
-	void listingAndSingleFileInspectionAreThePortableOnes() throws IOException {
+	void logicalListingOfAPathWin32RewritesIsRefused() {
+		// Win32 would list the sibling "work" for this path, and the portable listing would call its sizes exact.
+		FakePortable portable = new FakePortable();
+		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED, NO_FILES, portable);
+
+		assertThrows(IOException.class, () -> inspector.listFiles(tempDir.resolve("work."), false));
+		assertThrows(IOException.class, () -> inspector.listFiles(tempDir.resolve("work.").resolve("inner"), false));
+		assertThrows(IOException.class,
+				() -> inspector.listFiles(pathThatFailsWith(new IOError(new IOException("simulated failure"))), false));
+		assertTrue(portable.listedDirectories.isEmpty());
+	}
+
+	@Test
+	void logicalListingLeavesOutNamesThatDoNotLeadToTheirFile() throws IOException {
+		Path dir = tempDir.toAbsolutePath().normalize();
+		FakePortable portable = new FakePortable();
+		// What the JDK returns on Windows for a directory that holds "report" (5 bytes) and "report." (9 bytes):
+		// both names, and for the second the size of the first.
+		portable.listing.add(new ListedFile("report", 5L, Accounting.LOGICAL_EXACT));
+		portable.listing.add(new ListedFile("report.", 5L, Accounting.LOGICAL_EXACT));
+		portable.listing.add(new ListedFile("trailing ", 7L, Accounting.LOGICAL_EXACT));
+		portable.listing.add(new ListedFile("ok.txt", 3L, Accounting.LOGICAL_EXACT));
+		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED, NO_FILES, portable);
+
+		List<ListedFile> listed = inspector.listFiles(tempDir, false);
+
+		assertEquals(List.of(
+				new ListedFile("report", 5L, Accounting.LOGICAL_EXACT),
+				new ListedFile("ok.txt", 3L, Accounting.LOGICAL_EXACT)), listed);
+		assertEquals(List.of(dir), portable.listedDirectories);
+	}
+
+	@Test
+	void logicalInspectionOfAPathWin32RewritesIsRefused() throws IOException {
+		Path dir = tempDir.toAbsolutePath().normalize();
+		FakePortable portable = new FakePortable();
+		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED, NO_FILES, portable);
+
+		// Win32 would open "report", and "work\a.txt", for these.
+		assertThrows(IOException.class, () -> inspector.inspectFile(tempDir.resolve("report."), false));
+		assertThrows(IOException.class, () -> inspector.inspectFile(tempDir.resolve("work.").resolve("a.txt"), false));
+		assertThrows(IOException.class,
+				() -> inspector.inspectFile(pathThatFailsWith(new IOError(new IOException("simulated failure"))), false));
+		assertTrue(portable.inspectedFiles.isEmpty());
+
+		assertEquals(new ListedFile("report", 5L, Accounting.LOGICAL_EXACT),
+				inspector.inspectFile(tempDir.resolve("report"), false));
+		assertEquals(List.of(dir.resolve("report")), portable.inspectedFiles);
+	}
+
+	@Test
+	void logicalListingOfNothingIsEmpty() throws IOException {
+		FakePortable portable = new FakePortable();
+		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED, NO_FILES, portable);
+
+		assertTrue(inspector.listFiles(null, false).isEmpty());
+		assertTrue(portable.listedDirectories.isEmpty());
+	}
+
+	@Test
+	@EnabledOnOs(OS.WINDOWS)
+	void siblingOfADirectoryNamedWithATrailingDotIsNotListedInItsPlace() throws IOException {
+		Path work = Files.createDirectory(tempDir.resolve("work"));
+		Files.writeString(work.resolve("inside.txt"), "in work");
+		Path dotted = tempDir.resolve("work.");
+		// Nothing is named "work." here. Asked for it, the JDK lists "work": that is what the guard is for. Should
+		// a JDK stop doing that, there is nothing left to show.
+		assumeTrue(!DefaultFileInspector.INSTANCE.listFiles(dotted, false).isEmpty(),
+				"this JDK does not list the sibling of a dot-named path");
+
+		assertThrows(IOException.class, () -> inspectorWith(NEVER_ASKED).listFiles(dotted, false));
+		assertThrows(IOException.class, () -> inspectorWith(NEVER_ASKED).inspectFile(dotted.resolve("inside.txt"), false));
+	}
+
+	@Test
+	void logicalListingAndInspectionAreThePortableOnes() throws IOException {
+		// The file system is not asked through the Windows reader at all: NO_FILES fails the test if it is.
 		Path file = Files.writeString(tempDir.resolve("five.txt"), "12345");
-		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED);
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED);
 
 		List<ListedFile> listed = inspector.listFiles(tempDir, false);
 
@@ -427,6 +514,210 @@ class WindowsFileInspectorTest {
 		assertEquals("five.txt", listed.get(0).name());
 		assertEquals(5L, listed.get(0).bytes());
 		assertEquals(DefaultFileInspector.INSTANCE.inspectFile(file, false), inspector.inspectFile(file, false));
+	}
+
+	// ── Physical sizes: the listing ───────────────────────────────────────
+
+	@Test
+	void physicalListingReportsWhatTheFilesOfTheDirectoryOccupy() throws IOException {
+		Path dir = tempDir.toAbsolutePath().normalize();
+		FakeFiles files = new FakeFiles();
+		files.listing.add(entry(".", FILE_ATTRIBUTE_DIRECTORY, 0L, 0L));
+		files.listing.add(entry("..", FILE_ATTRIBUTE_DIRECTORY, 0L, 0L));
+		files.listing.add(entry("sub", FILE_ATTRIBUTE_DIRECTORY, 0L, 0L));
+		files.listing.add(entry("link", FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT, 10L, 0L));
+		files.listing.add(entry("plain.txt", FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
+		files.listing.add(entry("big.bin", FILE_ATTRIBUTE_ARCHIVE, 1_000_000L, 1_003_520L));
+		files.listing.add(entry("empty.txt", FILE_ATTRIBUTE_ARCHIVE, 0L, 0L));
+
+		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
+
+		// The files only, with the allocation and not the length. A listing does not say how many names a file
+		// has, so none of them is exact. Neither the reparse point nor the empty file is opened.
+		assertEquals(List.of(
+				new ListedFile("plain.txt", 8L, Accounting.SHARED_OR_APPROXIMATE),
+				new ListedFile("big.bin", 1_003_520L, Accounting.SHARED_OR_APPROXIMATE),
+				new ListedFile("empty.txt", 0L, Accounting.SHARED_OR_APPROXIMATE)), listed);
+		assertEquals(List.of(dir), files.listedDirectories);
+		assertTrue(files.openedEntries.isEmpty());
+	}
+
+	@Test
+	void fileListedWithNoAllocationIsOpenedForIt() throws IOException {
+		Path dir = tempDir.toAbsolutePath().normalize();
+		FakeFiles files = new FakeFiles();
+		// What a listing says about a file compressed by the Windows Overlay Filter.
+		files.listing.add(entry("compressed.dll", FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 0L));
+		files.listing.add(entry("locked.bin", FILE_ATTRIBUTE_ARCHIVE, 500L, 0L));
+		files.listing.add(entry("online-only.bin",
+				FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 1_000_000L, 0L));
+		files.entries.put(dir.resolve("compressed.dll"), new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 69_632L, 1_048_576L, 1));
+
+		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
+
+		// The file that cannot be opened counts as nothing, as the scanner counts it. The one whose data is
+		// elsewhere is not opened: that could make its provider fetch it.
+		assertEquals(List.of(
+				new ListedFile("compressed.dll", 69_632L, Accounting.SHARED_OR_APPROXIMATE),
+				new ListedFile("locked.bin", 0L, Accounting.SHARED_OR_APPROXIMATE),
+				new ListedFile("online-only.bin", 0L, Accounting.SHARED_OR_APPROXIMATE)), listed);
+		assertEquals(List.of(dir.resolve("compressed.dll"), dir.resolve("locked.bin")), files.openedEntries);
+	}
+
+	@Test
+	void fileWithSeveralNamesInTheDirectoryCarriesItsBytesOnce() throws IOException {
+		FakeFiles files = new FakeFiles();
+		files.listing.add(new ListedEntry("link-a.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 1_048_576L));
+		files.listing.add(new ListedEntry("other.txt", 8L, FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
+		files.listing.add(new ListedEntry("link-b.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 1_048_576L));
+		files.listing.add(new ListedEntry("link-c.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 1_048_576L));
+
+		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
+
+		// The scanner charges the directory once for the file. If every name carried the file's bytes, the listing
+		// would add up to more than the directory holds, and taking the listed sizes off it as the names are
+		// deleted would end below zero.
+		assertEquals(List.of(
+				new ListedFile("link-a.bin", 1_048_576L, Accounting.SHARED_OR_APPROXIMATE),
+				new ListedFile("other.txt", 8L, Accounting.SHARED_OR_APPROXIMATE),
+				new ListedFile("link-b.bin", 0L, Accounting.SHARED_OR_APPROXIMATE),
+				new ListedFile("link-c.bin", 0L, Accounting.SHARED_OR_APPROXIMATE)), listed);
+		assertEquals(1_048_576L + 8L, listed.stream().mapToLong(ListedFile::bytes).sum());
+	}
+
+	@Test
+	void nameThatIsLeftOutDoesNotCarryTheBytesOfItsFile() throws IOException {
+		FakeFiles files = new FakeFiles();
+		files.listing.add(new ListedEntry("link.", 7L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 1_048_576L));
+		files.listing.add(new ListedEntry("link-b.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 1_048_576L));
+		files.listing.add(new ListedEntry("link-c.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 1_048_576L));
+
+		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
+
+		// The first name that is listed carries them.
+		assertEquals(List.of(
+				new ListedFile("link-b.bin", 1_048_576L, Accounting.SHARED_OR_APPROXIMATE),
+				new ListedFile("link-c.bin", 0L, Accounting.SHARED_OR_APPROXIMATE)), listed);
+	}
+
+	@Test
+	void furtherNameOfAFileListedWithNoAllocationIsNotOpened() throws IOException {
+		Path dir = tempDir.toAbsolutePath().normalize();
+		FakeFiles files = new FakeFiles();
+		files.listing.add(new ListedEntry("compressed-a.dll", 9L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 0L));
+		files.listing.add(new ListedEntry("compressed-b.dll", 9L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 0L));
+		files.entries.put(dir.resolve("compressed-a.dll"),
+				new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 69_632L, 1_048_576L, 2));
+		files.entries.put(dir.resolve("compressed-b.dll"),
+				new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 69_632L, 1_048_576L, 2));
+
+		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
+
+		assertEquals(List.of(
+				new ListedFile("compressed-a.dll", 69_632L, Accounting.SHARED_OR_APPROXIMATE),
+				new ListedFile("compressed-b.dll", 0L, Accounting.SHARED_OR_APPROXIMATE)), listed);
+		assertEquals(List.of(dir.resolve("compressed-a.dll")), files.openedEntries);
+	}
+
+	@Test
+	void entriesWithoutAFileIdAreNotTakenForNamesOfOneFile() throws IOException {
+		// What a file system without 64-bit file IDs reports.
+		FakeFiles files = new FakeFiles();
+		files.listing.add(new ListedEntry("a.txt", 0L, FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
+		files.listing.add(new ListedEntry("b.txt", 0L, FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
+		files.listing.add(new ListedEntry("c.txt", -1L, FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
+		files.listing.add(new ListedEntry("d.txt", -1L, FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
+
+		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
+
+		assertEquals(List.of(8L, 8L, 8L, 8L), listed.stream().map(ListedFile::bytes).toList());
+	}
+
+	@Test
+	void nameThatDoesNotLeadToItsFileIsLeftOutOfThePhysicalListing() throws IOException {
+		FakeFiles files = new FakeFiles();
+		files.listing.add(entry("work.", FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
+		files.listing.add(entry("trailing ", FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
+		files.listing.add(entry("a/b", FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
+		files.listing.add(entry("ok.txt", FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
+
+		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
+
+		assertEquals(List.of(new ListedFile("ok.txt", 8L, Accounting.SHARED_OR_APPROXIMATE)), listed);
+	}
+
+	@Test
+	void physicalListingOfAPathWin32RewritesIsRefused() {
+		// Win32 would list the sibling "work" for this path.
+		FakeFiles files = new FakeFiles();
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED, files);
+
+		assertThrows(IOException.class, () -> inspector.listFiles(tempDir.resolve("work."), true));
+		assertThrows(IOException.class, () -> inspector.listFiles(tempDir.resolve("work.").resolve("inner"), true));
+		assertThrows(IOException.class,
+				() -> inspector.listFiles(pathThatFailsWith(new IOError(new IOException("simulated failure"))), true));
+		assertTrue(files.listedDirectories.isEmpty());
+	}
+
+	@Test
+	void physicalListingOfNothingIsEmptyAndOfAnUnreadableDirectoryFails() throws IOException {
+		FakeFiles files = new FakeFiles();
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED, files);
+
+		assertTrue(inspector.listFiles(null, true).isEmpty());
+		assertTrue(files.listedDirectories.isEmpty());
+
+		files.listFailure = new IOException("simulated: access denied");
+		assertThrows(IOException.class, () -> inspector.listFiles(tempDir, true));
+	}
+
+	// ── Physical sizes: one file ──────────────────────────────────────────
+
+	@Test
+	void fileWithASingleNameIsExact() throws IOException {
+		Path file = tempDir.toAbsolutePath().normalize().resolve("report.pdf");
+		FakeFiles files = new FakeFiles();
+		files.entries.put(file, new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 4_096L, 1_234L, 1));
+
+		ListedFile inspected = inspectorWith(NEVER_ASKED, files).inspectFile(tempDir.resolve("report.pdf"), true);
+
+		assertEquals(new ListedFile("report.pdf", 4_096L, Accounting.PHYSICAL_EXACT), inspected);
+		assertEquals(List.of(file), files.openedEntries);
+	}
+
+	@Test
+	void fileThatIsNotAnOrdinaryFileWithOneNameIsNotExact() throws IOException {
+		Path dir = tempDir.toAbsolutePath().normalize();
+		FakeFiles files = new FakeFiles();
+		files.entries.put(dir.resolve("linked.bin"), new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 4_096L, 1_234L, 2));
+		files.entries.put(dir.resolve("alias.exe"),
+				new OpenedFile(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT, 0L, 0L, 1));
+		files.entries.put(dir.resolve("folder"), new OpenedFile(FILE_ATTRIBUTE_DIRECTORY, 0L, 0L, 1));
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED, files);
+
+		// Deleting one of several names frees nothing; the scanner does not count reparse points or directories.
+		assertEquals(new ListedFile("linked.bin", 4_096L, Accounting.SHARED_OR_APPROXIMATE),
+				inspector.inspectFile(dir.resolve("linked.bin"), true));
+		assertEquals(new ListedFile("alias.exe", 0L, Accounting.SHARED_OR_APPROXIMATE),
+				inspector.inspectFile(dir.resolve("alias.exe"), true));
+		assertEquals(new ListedFile("folder", 0L, Accounting.SHARED_OR_APPROXIMATE),
+				inspector.inspectFile(dir.resolve("folder"), true));
+	}
+
+	@Test
+	void physicalInspectionFailsWhereTheFileCannotBeReached() {
+		FakeFiles files = new FakeFiles();
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED, files);
+
+		// A name Win32 rewrites: the file is not opened, because the answer would be about its sibling.
+		assertThrows(IOException.class, () -> inspector.inspectFile(tempDir.resolve("work.").resolve("a.txt"), true));
+		assertThrows(IOException.class, () -> inspector.inspectFile(tempDir.resolve("report."), true));
+		assertThrows(IOException.class,
+				() -> inspector.inspectFile(pathThatFailsWith(new IOError(new IOException("simulated failure"))), true));
+		assertTrue(files.openedEntries.isEmpty());
+
+		// A file that cannot be opened.
+		assertThrows(IOException.class, () -> inspector.inspectFile(tempDir.resolve("gone.txt"), true));
 	}
 
 	// ── What the JDK reports for a real junction ───────────────────────────
@@ -448,7 +739,7 @@ class WindowsFileInspectorTest {
 			assertFalse(attrs.isSymbolicLink(), "isSymbolicLink");
 
 			List<Path> asked = new ArrayList<>();
-			WindowsFileInspector inspector = new WindowsFileInspector(directory -> {
+			WindowsFileInspector inspector = inspectorWith(directory -> {
 				asked.add(directory);
 				return new ReparseDirectory(REPARSE_DIRECTORY, IO_REPARSE_TAG_MOUNT_POINT, "\\??\\" + target);
 			});
@@ -463,6 +754,90 @@ class WindowsFileInspectorTest {
 	}
 
 	// ── Helpers ────────────────────────────────────────────────────────────
+
+	/** For tests in which nothing is listed or opened through the Windows reader. */
+	private static final EntryReader NO_FILES = new EntryReader() {
+		@Override
+		public List<ListedEntry> list(Path directory) {
+			throw new AssertionError("listed " + directory);
+		}
+
+		@Override
+		public OpenedFile open(Path entry) {
+			throw new AssertionError("opened " + entry);
+		}
+	};
+
+	private static final AtomicLong NEXT_FILE_ID = new AtomicLong(1_000L);
+
+	/** A listed entry of a file of its own: no other entry has its file ID. */
+	private static ListedEntry entry(String name, int attributes, long endOfFile, long allocationSize) {
+		return new ListedEntry(name, NEXT_FILE_ID.getAndIncrement(), attributes, endOfFile, allocationSize);
+	}
+
+	/** Stands in for the JDK-based inspector behind the logical mode. */
+	private static final class FakePortable implements Capabilities.FileInspector {
+		final List<ListedFile> listing = new ArrayList<>();
+		final List<Path> listedDirectories = new ArrayList<>();
+		final List<Path> inspectedFiles = new ArrayList<>();
+
+		@Override
+		public List<ListedFile> listFiles(Path dir, boolean preferPhysicalSize) {
+			assertFalse(preferPhysicalSize);
+			listedDirectories.add(dir);
+			return listing;
+		}
+
+		@Override
+		public ListedFile inspectFile(Path file, boolean preferPhysicalSize) {
+			assertFalse(preferPhysicalSize);
+			inspectedFiles.add(file);
+			return new ListedFile(String.valueOf(file.getFileName()), 5L, Accounting.LOGICAL_EXACT);
+		}
+
+		@Override
+		public DeleteClassification classifyForPermanentDelete(
+				Path deleteRoot, FileStore parentRefStore, long parentRefDev, Set<Path> activeMountPoints, Path entry,
+				BasicFileAttributes attrs) {
+			throw new AssertionError("classified " + entry);
+		}
+	}
+
+	private static WindowsFileInspector inspectorWith(ReparseReader reader) {
+		return new WindowsFileInspector(reader, NO_FILES);
+	}
+
+	private static WindowsFileInspector inspectorWith(ReparseReader reader, EntryReader files) {
+		return new WindowsFileInspector(reader, files);
+	}
+
+	/** One directory's listing and the entries that can be opened, as the file system would report them. */
+	private static final class FakeFiles implements EntryReader {
+		final List<ListedEntry> listing = new ArrayList<>();
+		final Map<Path, OpenedFile> entries = new HashMap<>();
+		final List<Path> listedDirectories = new ArrayList<>();
+		final List<Path> openedEntries = new ArrayList<>();
+		IOException listFailure;
+
+		@Override
+		public List<ListedEntry> list(Path directory) throws IOException {
+			listedDirectories.add(directory);
+			if (listFailure != null) {
+				throw listFailure;
+			}
+			return listing;
+		}
+
+		@Override
+		public OpenedFile open(Path entry) throws IOException {
+			openedEntries.add(entry);
+			OpenedFile opened = entries.get(entry);
+			if (opened == null) {
+				throw new IOException("simulated: cannot open " + entry);
+			}
+			return opened;
+		}
+	}
 
 	private static DeleteClassification classifyTag(int tag, String substituteName) {
 		return WindowsCapabilities

@@ -132,7 +132,8 @@ public final class Win32 {
 	 * thread of the app, the UI included. With {@code TO_NATIVE} the thread is marked as being in native code for the
 	 * duration of the call and nothing waits for it.
 	 * <p>
-	 * Use these for paths the user picked, where the device behind them is unknown. Call each from a method that does
+	 * Use these for paths the user picked, where the device behind them is unknown, and for the calls a scan repeats
+	 * for every directory, which a slow or sleeping disk can hold up. Call each from a method that does
 	 * nothing but make the call (see the kernel32 comment above for why), and do not read {@link #GetLastError()}
 	 * afterwards: returning to Java can involve system calls of its own, which may have replaced the value.
 	 */
@@ -154,6 +155,11 @@ public final class Win32 {
 		public static native int DeviceIoControl(
 				HANDLE hDevice, int dwIoControlCode, PointerBase lpInBuffer, int nInBufferSize, PointerBase lpOutBuffer,
 				int nOutBufferSize, CIntPointer lpBytesReturned, PointerBase lpOverlapped);
+
+		@CFunction(value = "OpenFileById")
+		public static native HANDLE OpenFileById(
+				HANDLE hVolumeHint, PointerBase lpFileId, int dwDesiredAccess, int dwShareMode,
+				PointerBase lpSecurityAttributes, int dwFlagsAndAttributes);
 
 		@CFunction(value = "GetFileInformationByHandleEx")
 		public static native int GetFileInformationByHandleEx(

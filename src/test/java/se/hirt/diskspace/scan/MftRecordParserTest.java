@@ -33,11 +33,11 @@ import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import se.hirt.diskspace.model.DirectoryNode;
 import se.hirt.diskspace.scan.MftScanner.BuildState;
+import se.hirt.diskspace.scan.MftScanner.ListedEntry;
 import se.hirt.diskspace.scan.MftScanner.MftRecord;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -62,6 +62,14 @@ class MftRecordParserTest {
 	private static final int FILE_ATTRIBUTE_DIRECTORY = 0x10;
 	private static final int FILE_ATTRIBUTE_ARCHIVE = 0x20;
 	private static final int FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+	private static final int FILE_ATTRIBUTE_OFFLINE = 0x1000;
+	private static final int FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x40000;
+	private static final int FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x400000;
+
+	/** For listings in which no file may be opened: every entry says what it occupies, or must not be asked. */
+	private static final MftScanner.AllocationProbe NEVER_ASKED = fileId -> {
+		throw new AssertionError("file " + fileId + " was opened");
+	};
 
 	// ── USN_RECORD_V2 ──────────────────────────────────────────────────────
 
@@ -99,6 +107,17 @@ class MftRecordParserTest {
 		putUsnRecord(buf, 0, 10L, 5L, FILE_ATTRIBUTE_ARCHIVE, "Übersicht 文件.txt");
 
 		assertEquals("Übersicht 文件.txt", MftScanner.parseUsnRecord(buf, 0).name());
+	}
+
+	@Test
+	void usnRecordNameThatIsNotValidUtf16IsKeptAsItIs() {
+		// NTFS stores any sequence of 16-bit units. A decoder would put U+FFFD where the lone surrogate is, and
+		// that is the name of another file.
+		String name = "a\uD800b.txt";
+		ByteBuffer buf = buffer(256);
+		putUsnRecord(buf, 0, 9L, 5L, FILE_ATTRIBUTE_ARCHIVE, name);
+
+		assertEquals(name, MftScanner.parseUsnRecord(buf, 0).name());
 	}
 
 	@Test
@@ -199,19 +218,119 @@ class MftRecordParserTest {
 	// ── FILE_ID_BOTH_DIR_INFO ──────────────────────────────────────────────
 
 	@Test
-	void directoryListingReportsTheLogicalSizeOfEachWantedFile() {
+	void directoryListingReportsWhatEachWantedFileOccupies() {
 		ByteBuffer buf = buffer(2048);
 		int offset = 0;
 		offset += putDirEntry(buf, offset, false, 20L, FILE_ATTRIBUTE_ARCHIVE, 1_234L, 4_096L, "wanted.bin");
-		offset += putDirEntry(buf, offset, false, 21L, FILE_ATTRIBUTE_ARCHIVE, 777L, 4_096L, "not-asked-for.bin");
+		offset += putDirEntry(buf, offset, false, 21L, FILE_ATTRIBUTE_ARCHIVE, 777L, 8_192L, "not-asked-for.bin");
 		putDirEntry(buf, offset, true, 22L, FILE_ATTRIBUTE_ARCHIVE, 0L, 0L, "empty.bin");
 		MftRecord wanted = file(20L, "wanted.bin");
 		MftRecord empty = file(22L, "empty.bin");
 
 		Map<MftRecord, Long> sizes = new HashMap<>();
-		MftScanner.consumeDirEntries(buf, wantedById(wanted, empty), sizes::put);
+		// The allocation, not the length; and an empty file occupies nothing, which is no reason to open it.
+		MftScanner.consumeDirEntries(buf, wantedById(wanted, empty), NEVER_ASKED, sizes::put);
 
-		assertEquals(Map.of(wanted, 1_234L, empty, 0L), sizes);
+		assertEquals(Map.of(wanted, 4_096L, empty, 0L), sizes);
+	}
+
+	@Test
+	void fileListedWithNoAllocationIsAskedForIt() {
+		// What a listing says about a sparse file that holds data, and about one compressed by the Windows Overlay
+		// Filter: a size, and nothing on disk.
+		ByteBuffer buf = buffer(2048);
+		int offset = 0;
+		offset += putDirEntry(buf, offset, false, 70L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 0L, "compressed.dll");
+		putDirEntry(buf, offset, true, 71L, FILE_ATTRIBUTE_ARCHIVE, 5L, 8L, "plain.txt");
+		MftRecord hidden = file(70L, "compressed.dll");
+		MftRecord plain = file(71L, "plain.txt");
+
+		List<Long> asked = new ArrayList<>();
+		Map<MftRecord, Long> sizes = new HashMap<>();
+		MftScanner.consumeDirEntries(buf, wantedById(hidden, plain), fileId -> {
+			asked.add(fileId);
+			return 69_632L;
+		}, sizes::put);
+
+		assertEquals(List.of(70L), asked);
+		assertEquals(Map.of(hidden, 69_632L, plain, 8L), sizes);
+	}
+
+	@Test
+	void fileThatCannotBeAskedCountsAsNothing() {
+		ByteBuffer buf = buffer(512);
+		putDirEntry(buf, 0, true, 72L, FILE_ATTRIBUTE_ARCHIVE, 500L, 0L, "locked.bin");
+		MftRecord locked = file(72L, "locked.bin");
+
+		Map<MftRecord, Long> sizes = new HashMap<>();
+		MftScanner.consumeDirEntries(buf, wantedById(locked), fileId -> -1L, sizes::put);
+
+		assertEquals(Map.of(locked, 0L), sizes);
+	}
+
+	@Test
+	void fileWhoseDataIsElsewhereIsNotOpened() {
+		// Opening such a file can make its sync provider fetch it.
+		int[] recall = { FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS };
+		for (int attribute : recall) {
+			ByteBuffer buf = buffer(512);
+			putDirEntry(buf, 0, true, 73L, FILE_ATTRIBUTE_ARCHIVE | attribute, 1_000_000L, 0L, "online-only.bin");
+			MftRecord placeholder = file(73L, "online-only.bin");
+
+			Map<MftRecord, Long> sizes = new HashMap<>();
+			MftScanner.consumeDirEntries(buf, wantedById(placeholder), NEVER_ASKED, sizes::put);
+
+			assertEquals(Map.of(placeholder, 0L), sizes, "attribute 0x" + Integer.toHexString(attribute));
+		}
+	}
+
+	@Test
+	void listingIsDoubtedOnlyForAFileWithASizeAndNoAllocation() {
+		assertTrue(MftScanner.listingHidesAllocation(FILE_ATTRIBUTE_ARCHIVE, 1L, 0L));
+		assertTrue(MftScanner.listingHidesAllocation(0, 1_048_576L, 0L));
+
+		assertFalse(MftScanner.listingHidesAllocation(FILE_ATTRIBUTE_ARCHIVE, 0L, 0L), "an empty file");
+		assertFalse(MftScanner.listingHidesAllocation(FILE_ATTRIBUTE_ARCHIVE, 1L, 8L), "an allocation is listed");
+		assertFalse(MftScanner.listingHidesAllocation(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_OFFLINE, 1L, 0L));
+		assertFalse(MftScanner.listingHidesAllocation(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_RECALL_ON_OPEN, 1L, 0L));
+		assertFalse(MftScanner.listingHidesAllocation(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 1L,
+				0L));
+	}
+
+	@Test
+	void listingIsReadEntryByEntryWithNamesAndBothSizes() {
+		ByteBuffer buf = buffer(2048);
+		int offset = 0;
+		offset += putDirEntry(buf, offset, false, 80L, FILE_ATTRIBUTE_DIRECTORY, 0L, 0L, ".");
+		offset += putDirEntry(buf, offset, false, 81L, FILE_ATTRIBUTE_DIRECTORY, 0L, 0L, "sub");
+		offset += putDirEntry(buf, offset, false, 82L, FILE_ATTRIBUTE_ARCHIVE, 1_234L, 4_096L, "plain.txt");
+		putDirEntry(buf, offset, true, 83L, FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT, 9L, 0L, "a\uD800b");
+
+		List<ListedEntry> entries = new ArrayList<>();
+		MftScanner.readDirEntries(buf, entries::add);
+
+		assertEquals(List.of(
+				new ListedEntry(".", 80L, FILE_ATTRIBUTE_DIRECTORY, 0L, 0L),
+				new ListedEntry("sub", 81L, FILE_ATTRIBUTE_DIRECTORY, 0L, 0L),
+				new ListedEntry("plain.txt", 82L, FILE_ATTRIBUTE_ARCHIVE, 1_234L, 4_096L),
+				new ListedEntry("a\uD800b", 83L, FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT, 9L, 0L)),
+				entries);
+	}
+
+	@Test
+	void listingEntryWhoseNameDoesNotLieInsideTheBufferIsLeftOut() {
+		ByteBuffer buf = buffer(512);
+		int second = putDirEntry(buf, 0, false, 84L, FILE_ATTRIBUTE_ARCHIVE, 1L, 8L, "first.txt");
+		putDirEntry(buf, second, true, 85L, FILE_ATTRIBUTE_ARCHIVE, 2L, 8L, "second.txt");
+
+		// A length that runs past the buffer, a negative one, and an odd one: none of them is a name.
+		for (int nameLength : new int[] { 512, -2, 7 }) {
+			buf.putInt(60, nameLength);
+			List<String> names = new ArrayList<>();
+			MftScanner.readDirEntries(buf, entry -> names.add(entry.name()));
+
+			assertEquals(List.of("second.txt"), names, "name length " + nameLength);
+		}
 	}
 
 	@Test
@@ -228,7 +347,7 @@ class MftRecordParserTest {
 		Map<Long, MftRecord> wanted = wantedById(linked, other);
 
 		List<MftRecord> reported = new ArrayList<>();
-		MftScanner.consumeDirEntries(buf, wanted, (rec, size) -> reported.add(rec));
+		MftScanner.consumeDirEntries(buf, wanted, NEVER_ASKED, (rec, size) -> reported.add(rec));
 
 		assertEquals(List.of(linked, other), reported);
 		assertTrue(wanted.isEmpty(), "what has been reported is taken out of the map");
@@ -245,8 +364,8 @@ class MftRecordParserTest {
 		Map<Long, MftRecord> wanted = wantedById(linked);
 
 		List<MftRecord> reported = new ArrayList<>();
-		MftScanner.consumeDirEntries(first, wanted, (rec, size) -> reported.add(rec));
-		MftScanner.consumeDirEntries(second, wanted, (rec, size) -> reported.add(rec));
+		MftScanner.consumeDirEntries(first, wanted, NEVER_ASKED, (rec, size) -> reported.add(rec));
+		MftScanner.consumeDirEntries(second, wanted, NEVER_ASKED, (rec, size) -> reported.add(rec));
 
 		assertEquals(List.of(linked), reported);
 	}
@@ -262,10 +381,12 @@ class MftRecordParserTest {
 		MftRecord plain = file(32L, "plain.txt");
 
 		Map<MftRecord, Long> sizes = new HashMap<>();
-		// All three IDs are asked for; the attributes alone have to rule the first two out.
-		MftScanner.consumeDirEntries(buf, wantedById(file(30L, "subfolder"), file(31L, "link.txt"), plain), sizes::put);
+		// All three IDs are asked for; the attributes alone have to rule the first two out. The link has a size and
+		// no allocation, and is not opened either.
+		MftScanner.consumeDirEntries(buf, wantedById(file(30L, "subfolder"), file(31L, "link.txt"), plain), NEVER_ASKED,
+				sizes::put);
 
-		assertEquals(Map.of(plain, 9L), sizes);
+		assertEquals(Map.of(plain, 4_096L), sizes);
 	}
 
 	@Test
@@ -277,9 +398,9 @@ class MftRecordParserTest {
 		MftRecord last = file(40L, "last.bin");
 
 		Map<MftRecord, Long> sizes = new HashMap<>();
-		MftScanner.consumeDirEntries(buf, wantedById(last, file(41L, "stale.bin")), sizes::put);
+		MftScanner.consumeDirEntries(buf, wantedById(last, file(41L, "stale.bin")), NEVER_ASKED, sizes::put);
 
-		assertEquals(Map.of(last, 10L), sizes);
+		assertEquals(Map.of(last, 4_096L), sizes);
 	}
 
 	@Test
@@ -290,16 +411,16 @@ class MftRecordParserTest {
 		MftRecord first = file(50L, "first.bin");
 
 		Map<MftRecord, Long> sizes = new HashMap<>();
-		MftScanner.consumeDirEntries(buf, wantedById(first), sizes::put);
+		MftScanner.consumeDirEntries(buf, wantedById(first), NEVER_ASKED, sizes::put);
 
-		assertEquals(Map.of(first, 10L), sizes);
+		assertEquals(Map.of(first, 4_096L), sizes);
 	}
 
 	@Test
 	void directoryListingStopsAtALinkTooLargeToAddToTheOffset() {
 		ByteBuffer buf = buffer(2048);
 		int second = putDirEntry(buf, 0, false, 60L, FILE_ATTRIBUTE_ARCHIVE, 10L, 4_096L, "first.bin");
-		putDirEntry(buf, second, false, 61L, FILE_ATTRIBUTE_ARCHIVE, 20L, 4_096L, "second.bin");
+		putDirEntry(buf, second, false, 61L, FILE_ATTRIBUTE_ARCHIVE, 20L, 8_192L, "second.bin");
 		MftRecord first = file(60L, "first.bin");
 		MftRecord secondFile = file(61L, "second.bin");
 
@@ -307,10 +428,10 @@ class MftRecordParserTest {
 		for (int link : new int[] { Integer.MAX_VALUE, Integer.MAX_VALUE - second + 1 }) {
 			buf.putInt(second, link);
 			Map<MftRecord, Long> sizes = new HashMap<>();
-			MftScanner.consumeDirEntries(buf, wantedById(first, secondFile), sizes::put);
+			MftScanner.consumeDirEntries(buf, wantedById(first, secondFile), NEVER_ASKED, sizes::put);
 
 			// The entry that carries the bad link is itself intact, so it still counts.
-			assertEquals(Map.of(first, 10L, secondFile, 20L), sizes, "link " + link);
+			assertEquals(Map.of(first, 4_096L, secondFile, 8_192L), sizes, "link " + link);
 		}
 	}
 
@@ -318,20 +439,20 @@ class MftRecordParserTest {
 	void directoryListingStopsAtANegativeLink() {
 		ByteBuffer buf = buffer(2048);
 		int second = putDirEntry(buf, 0, false, 62L, FILE_ATTRIBUTE_ARCHIVE, 10L, 4_096L, "first.bin");
-		putDirEntry(buf, second, false, 63L, FILE_ATTRIBUTE_ARCHIVE, 20L, 4_096L, "second.bin");
+		putDirEntry(buf, second, false, 63L, FILE_ATTRIBUTE_ARCHIVE, 20L, 8_192L, "second.bin");
 		buf.putInt(second, -second); // back to the first entry: following it would never end
 		MftRecord first = file(62L, "first.bin");
 		MftRecord secondFile = file(63L, "second.bin");
 
 		Map<MftRecord, Long> sizes = new HashMap<>();
 		List<MftRecord> reported = new ArrayList<>();
-		MftScanner.consumeDirEntries(buf, wantedById(first, secondFile), (rec, size) -> {
+		MftScanner.consumeDirEntries(buf, wantedById(first, secondFile), NEVER_ASKED, (rec, size) -> {
 			reported.add(rec);
 			sizes.put(rec, size);
 		});
 
 		assertEquals(List.of(first, secondFile), reported);
-		assertEquals(Map.of(first, 10L, secondFile, 20L), sizes);
+		assertEquals(Map.of(first, 4_096L, secondFile, 8_192L), sizes);
 	}
 
 	@Test
@@ -339,15 +460,15 @@ class MftRecordParserTest {
 		ByteBuffer buf = buffer(2048);
 		putDirEntry(buf, 0, false, 64L, FILE_ATTRIBUTE_ARCHIVE, 10L, 4_096L, "first.bin");
 		// No entry can start inside the fixed part of the one before it. Read as one anyway, the bytes at offset 8
-		// would be a file (attributes 0) of 4096 bytes (the first entry's AllocationSize) with the ID planted below.
+		// would be a file (attributes 0) with an allocation and the ID planted below.
 		buf.putInt(0, 8);
 		buf.putLong(8 + 96, 65L);
 		MftRecord first = file(64L, "first.bin");
 
 		Map<MftRecord, Long> sizes = new HashMap<>();
-		MftScanner.consumeDirEntries(buf, wantedById(first, file(65L, "phantom.bin")), sizes::put);
+		MftScanner.consumeDirEntries(buf, wantedById(first, file(65L, "phantom.bin")), NEVER_ASKED, sizes::put);
 
-		assertEquals(Map.of(first, 10L), sizes);
+		assertEquals(Map.of(first, 4_096L), sizes);
 	}
 
 	@Test
@@ -464,7 +585,19 @@ class MftRecordParserTest {
 	}
 
 	@Test
-	void reparsePointsAndWhatLiesBehindThemStayOutOfTheTree() {
+	void fileWithAReparsePointIsKeptForTheSizeLookup() {
+		// A file compressed by the Windows Overlay Filter carries a reparse point in the MFT enumeration. Its
+		// directory lists it as an ordinary file, and that listing decides whether it counts.
+		BuildState state = newState();
+		MftRecord compressed = new MftRecord(123L, MftScanner.ROOT_FILE_ID, "compressed.dll", false, true);
+
+		MftScanner.handleRecord(compressed, state);
+
+		assertEquals(List.of(compressed), state.filesByParentId.get(MftScanner.ROOT_FILE_ID));
+	}
+
+	@Test
+	void directoriesWithAReparsePointAndWhatLiesBehindThemStayOutOfTheTree() {
 		BuildState state = newState();
 		MftRecord junction = new MftRecord(120L, MftScanner.ROOT_FILE_ID, "Junction", true, true);
 		MftRecord behind = file(121L, 120L, "elsewhere.txt");
@@ -499,7 +632,7 @@ class MftRecordParserTest {
 	/** Writes a USN_RECORD_V2 at {@code offset} and returns its length, rounded up to 8 bytes as NTFS does. */
 	private static int putUsnRecord(
 			ByteBuffer buf, int offset, long fileId, long parentId, int attributes, String name) {
-		byte[] nameBytes = name.getBytes(StandardCharsets.UTF_16LE);
+		byte[] nameBytes = utf16(name);
 		int length = (60 + nameBytes.length + 7) & ~7;
 		buf.putInt(offset, length);                         // RecordLength
 		buf.putShort(offset + 4, (short) 2);                // MajorVersion
@@ -519,7 +652,7 @@ class MftRecordParserTest {
 	private static int putDirEntry(
 			ByteBuffer buf, int offset, boolean last, long fileId, int attributes, long endOfFile,
 			long allocationSize, String name) {
-		byte[] nameBytes = name.getBytes(StandardCharsets.UTF_16LE);
+		byte[] nameBytes = utf16(name);
 		int length = (104 + nameBytes.length + 7) & ~7;
 		buf.putInt(offset, last ? 0 : length);              // NextEntryOffset
 		buf.putLong(offset + 40, endOfFile);                // EndOfFile
@@ -529,6 +662,14 @@ class MftRecordParserTest {
 		buf.putLong(offset + 96, fileId);                   // FileId
 		buf.put(offset + 104, nameBytes);
 		return length;
+	}
+
+	/** The UTF-16 code units of {@code name} as they are, also where they are not valid UTF-16. */
+	private static byte[] utf16(String name) {
+		ByteBuffer bytes = ByteBuffer.allocate(name.length() * 2).order(ByteOrder.LITTLE_ENDIAN);
+		for (int i = 0; i < name.length(); i++)
+			bytes.putChar(name.charAt(i));
+		return bytes.array();
 	}
 
 	private static BuildState newState() {

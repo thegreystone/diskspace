@@ -129,6 +129,12 @@ class MftScannerLifecycleTest extends AbstractScannerLifecycleContractTest<MftSc
 	// ── Release order ──────────────────────────────────────────────────────
 
 	@Test
+	void chargesWhatFilesOccupyOnTheVolume() {
+		// The UI asks this to pick the matching sizes for its own listings of a folder.
+		assertTrue(new Harness().scanner.usesPhysicalSize());
+	}
+
+	@Test
 	void completedScanReleasesTheVolumeBeforeItsCallback() throws Exception {
 		Path root = createStandardFixture(tempDir);
 		Harness harness = new Harness();
