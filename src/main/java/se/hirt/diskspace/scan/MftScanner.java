@@ -211,8 +211,26 @@ public final class MftScanner implements Scanner {
 	/** {@code GetDriveTypeW} result for a drive letter that is mapped to a network share. */
 	private static final int DRIVE_REMOTE = 4;
 
-	/** What {@link #probeVolumeOpen} found for a drive letter, and which volume was behind the letter at the time. */
-	private record ProbeResult(String volumeIdentity, boolean canScan) {
+	/** Size, in {@code wchar_t}s, of the buffer {@link #driveMapping} reads a drive letter's mapping into. */
+	private static final int DRIVE_MAPPING_CHARS = 1024;
+
+	/**
+	 * What {@link #probeVolumeOpen} found for a drive letter, with what the letter mapped to at the time (see
+	 * {@link #driveMapping}) and how the caller described the volume (see {@link #volumeIdentity}).
+	 */
+	record ProbeResult(String driveMapping, String volumeIdentity, boolean canScan) {
+
+		/**
+		 * True iff this result still answers for a letter that now maps to {@code currentMapping}, asked about by a
+		 * caller that describes the volume as {@code currentIdentity}. The mapping is the part that is read fresh on
+		 * every call: a caller can hold on to a {@link Volume} from before the letter was remapped, as a tab does
+		 * across rescans, and its description then still matches. A mapping that could not be read ({@code null})
+		 * never matches, because nothing then says the letter still leads where it did.
+		 */
+		boolean answersFor(String currentMapping, String currentIdentity) {
+			return currentMapping != null && currentMapping.equals(driveMapping)
+					&& volumeIdentity.equals(currentIdentity);
+		}
 	}
 
 	/** Per-drive capability cache; see {@link #canScan(Volume)}. */
@@ -285,9 +303,11 @@ public final class MftScanner implements Scanner {
 	 * under the NTFS root directory's file ID, so scanning {@code C:\Users} this way would report all of {@code C:}
 	 * underneath that folder, with paths that do not exist. Folder targets fall back to
 	 * {@link ParallelDirectoryScanner}.
-	 * <p>The result is cached per drive letter, together with the identity of the volume it was measured on. A letter
-	 * that has since been given to another volume (a different disk, a {@code subst} mapping) is probed again, and a
-	 * scan that fails drops the entry; see {@link #enumerateAndBuild}.
+	 * <p>The result is cached per drive letter, together with what the letter mapped to and how the caller described
+	 * the volume when it was measured. Every call reads the letter's current mapping and compares both, so a letter
+	 * that has since been given to something else (a {@code subst} folder, another disk, a share) is probed again
+	 * rather than answered from the cache, whether or not the caller's {@link Volume} is up to date. A scan that fails
+	 * drops the entry as well; see {@link #enumerateAndBuild}.
 	 */
 	public static boolean canScan(Volume v) {
 		if (!isAvailable())
@@ -296,11 +316,18 @@ public final class MftScanner implements Scanner {
 		if (drive == null)
 			return false;
 		String identity = volumeIdentity(v);
+		// Read before probing. If the letter is remapped in between, the entry then carries the older mapping and
+		// the next call probes again; read afterwards, it would pair the new mapping with an answer measured on
+		// the old one.
+		String mapping = driveMapping(drive);
 		ProbeResult cached = CAN_SCAN_CACHE.get(drive);
-		if (cached != null && cached.volumeIdentity().equals(identity))
-			return cached.canScan();
+		if (cached != null) {
+			if (cached.answersFor(mapping, identity))
+				return cached.canScan();
+			LOG.fine(() -> "canScan: " + drive + ":\\ cached answer is for another drive mapping or volume");
+		}
 		boolean ok = probeVolumeOpen(drive);
-		CAN_SCAN_CACHE.put(drive, new ProbeResult(identity, ok));
+		CAN_SCAN_CACHE.put(drive, new ProbeResult(mapping, identity, ok));
 		LOG.fine(() -> "canScan: " + drive + ":\\ -> " + ok);
 		return ok;
 	}
@@ -349,6 +376,35 @@ public final class MftScanner implements Scanner {
 	 */
 	static String volumeIdentity(Volume v) {
 		return v.deviceName() + "|" + v.totalBytes();
+	}
+
+	/**
+	 * What {@code drive} currently maps to in the device namespace, or {@code null} when that cannot be read:
+	 * {@code \Device\HarddiskVolume3} for a volume, {@code \??\C:\folder} for a {@code subst} drive,
+	 * {@code \Device\LanmanRedirector\...} for a mapped share. Remapping a letter changes this string, which is how
+	 * {@link #canScan} notices without relying on the caller's {@link Volume}.
+	 * <p>It is a lookup of the name alone and takes about a microsecond. The drive is not opened, so unlike the
+	 * probe this cannot wait on a disk that has stopped answering, and it can run on every {@code canScan} call,
+	 * which the picker and the tab header make on the JavaFX thread.
+	 */
+	private static String driveMapping(String drive) {
+		CCharPointer name = Win32.allocWideString(drive + ":");
+		Pointer target = UnmanagedMemory.malloc(DRIVE_MAPPING_CHARS * 2);
+		try {
+			int stored = Win32.QueryDosDeviceW(name, target, DRIVE_MAPPING_CHARS);
+			// The current mapping is the first string; older definitions of the same name may follow it.
+			StringBuilder mapping = new StringBuilder();
+			for (int i = 0; i < stored; i++) {
+				char c = target.readChar(i * 2);
+				if (c == 0)
+					break;
+				mapping.append(c);
+			}
+			return mapping.isEmpty() ? null : mapping.toString();
+		} finally {
+			UnmanagedMemory.free(target);
+			UnmanagedMemory.free(name);
+		}
 	}
 
 	/**

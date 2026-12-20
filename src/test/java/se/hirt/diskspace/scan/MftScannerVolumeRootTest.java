@@ -211,6 +211,33 @@ class MftScannerVolumeRootTest {
 		assertNotEquals(MftScanner.volumeIdentity(disk), MftScanner.volumeIdentity(otherSize));
 	}
 
+	@Test
+	void cachedAnswerIsReusedOnlyWhileTheLetterMapsToTheSameDeviceAndVolume() {
+		MftScanner.ProbeResult eligible = new MftScanner.ProbeResult("\\Device\\HarddiskVolume7", "Data|2000", true);
+		assertTrue(eligible.answersFor("\\Device\\HarddiskVolume7", "Data|2000"));
+
+		// The letter now leads somewhere else, and the caller still describes the volume it used to be: a tab
+		// that keeps its Volume across rescans. The mapping alone has to give it away.
+		assertFalse(eligible.answersFor("\\??\\C:\\Projects", "Data|2000"));
+		assertFalse(eligible.answersFor("\\Device\\HarddiskVolume9", "Data|2000"));
+		assertFalse(eligible.answersFor("\\Device\\LanmanRedirector\\;E:0000000000012345\\server\\share",
+				"Data|2000"));
+
+		// Same mapping, but the caller describes another volume.
+		assertFalse(eligible.answersFor("\\Device\\HarddiskVolume7", "Photos|64000"));
+	}
+
+	@Test
+	void cachedAnswerIsNotReusedWhenTheMappingCannotBeRead() {
+		MftScanner.ProbeResult eligible = new MftScanner.ProbeResult("\\Device\\HarddiskVolume7", "Data|2000", true);
+		assertFalse(eligible.answersFor(null, "Data|2000"));
+
+		// Nor is an answer that was measured without a known mapping, whatever the letter maps to now.
+		MftScanner.ProbeResult unknown = new MftScanner.ProbeResult(null, "Data|2000", true);
+		assertFalse(unknown.answersFor(null, "Data|2000"));
+		assertFalse(unknown.answersFor("\\Device\\HarddiskVolume7", "Data|2000"));
+	}
+
 	// ── File ID rule ───────────────────────────────────────────────────────
 
 	@Test

@@ -111,6 +111,18 @@ public final class Win32 {
 	@CFunction(value = "GetDriveTypeW", transition = Transition.NO_TRANSITION)
 	public static native int GetDriveTypeW(CCharPointer lpRootPathName);
 
+	/**
+	 * Writes what the MS-DOS device name {@code lpDeviceName} ({@code "E:"}, without a trailing backslash) currently
+	 * maps to into {@code lpTargetPath}: {@code \Device\HarddiskVolume3} for a volume, {@code \??\C:\folder} for a
+	 * {@code subst} drive, {@code \Device\LanmanRedirector\...} for a mapped share. The current mapping is the first
+	 * null-terminated string; older definitions of the same name may follow it, and one more null ends the list.
+	 * {@code ucchMax} is the buffer size in {@code wchar_t}s. Returns the number of {@code wchar_t}s stored, or 0 on
+	 * failure (a name with no mapping fails with {@code ERROR_FILE_NOT_FOUND}). This is a lookup in the object
+	 * manager's namespace; the device behind the name is not opened.
+	 */
+	@CFunction(value = "QueryDosDeviceW", transition = Transition.NO_TRANSITION)
+	public static native int QueryDosDeviceW(CCharPointer lpDeviceName, PointerBase lpTargetPath, int ucchMax);
+
 	// ── advapi32 ──────────────────────────────────────────────────────────
 
 	@CFunction(value = "OpenProcessToken", transition = Transition.NO_TRANSITION)
