@@ -38,6 +38,7 @@ import org.graalvm.nativeimage.c.type.WordPointer;
 import org.graalvm.word.Pointer;
 import org.graalvm.word.WordFactory;
 import se.hirt.diskspace.model.DirectoryNode;
+import se.hirt.diskspace.model.StorageProfile;
 import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.scan.Win32.HANDLE;
 
@@ -66,8 +67,11 @@ import java.util.logging.Logger;
  * is older, more universally supported, and unlocks incremental rescan via {@code FSCTL_READ_USN_JOURNAL} as a
  * follow-up.
  * <p>Requires admin / {@code SeBackupPrivilege} + {@code SeManageVolumePrivilege} to open the
- * raw volume handle and read the MFT. Capability check in {@link #canScan(Volume)} is cached per mount path for the JVM
- * lifetime.
+ * raw volume handle and read the MFT. Capability check in {@link #canScan(Volume)} is cached per drive letter, for as
+ * long as the same volume stays behind the letter and scans of it succeed.
+ * <p>Scans whole local volumes only: the target must be the root directory of a drive-letter NTFS volume. A folder, a
+ * volume mounted on a folder, a {@code subst} drive, or a mapped network drive is rejected by {@link #canScan(Volume)}
+ * and again when the scan starts.
  * <p><b>Native-image only.</b> All Win32 calls go through {@link Win32}'s {@code @CFunction}
  * bindings, which resolve only when running as a built native-image. {@link #isAvailable()} returns false in JVM dev
  * mode so {@code Scanner.forVolume(...)} falls back to {@link ParallelDirectoryScanner} there.
@@ -187,17 +191,32 @@ public final class MftScanner implements Scanner {
 	private static final int FILE_ID_BOTH_DIR_INFO = 10;
 	/** {@code FileIdBothDirectoryRestartInfo} — same as above but resets the enumeration cursor. */
 	private static final int FILE_ID_BOTH_DIR_RESTART_INFO = 11;
+	/** {@code FileIdInfo} — returns FILE_ID_INFO (volume serial number + 128-bit file ID) for an open handle. */
+	private static final int FILE_ID_INFO = 18;
+	/** {@code sizeof(FILE_ID_INFO)}: 8-byte volume serial number followed by a 16-byte FILE_ID_128. */
+	private static final int FILE_ID_INFO_SIZE = 24;
 
 	private static final long PROGRESS_INTERVAL_NANOS = 100_000_000L; // 10 Hz
 
 	/** Files at or above this size become their own sunburst sector. 1 GB decimal. */
 	private static final long LARGE_FILE_THRESHOLD_BYTES = 1_000_000_000L;
 
-	/** NTFS volume root directory is always at MFT record index 5 with sequence 5. */
+	/**
+	 * NTFS volume root directory is always at MFT record index 5 with sequence 5. The scan root is registered under
+	 * this ID, so the handle the enumeration runs on must be open on exactly this directory; see
+	 * {@link #isNtfsRootDirectory}.
+	 */
 	private static final long ROOT_FILE_ID = 0x0005_000000000005L;
 
-	/** Per-mount capability cache; see {@link #canScan(Volume)}. */
-	private static final ConcurrentMap<String, Boolean> CAN_SCAN_CACHE = new ConcurrentHashMap<>();
+	/** {@code GetDriveTypeW} result for a drive letter that is mapped to a network share. */
+	private static final int DRIVE_REMOTE = 4;
+
+	/** What {@link #probeVolumeOpen} found for a drive letter, and which volume was behind the letter at the time. */
+	private record ProbeResult(String volumeIdentity, boolean canScan) {
+	}
+
+	/** Per-drive capability cache; see {@link #canScan(Volume)}. */
+	private static final ConcurrentMap<String, ProbeResult> CAN_SCAN_CACHE = new ConcurrentHashMap<>();
 
 	private volatile boolean cancelled;
 	private volatile Thread coordinator;
@@ -260,33 +279,161 @@ public final class MftScanner implements Scanner {
 	}
 
 	/**
-	 * True iff the volume can be scanned via MFT: Windows + NTFS + drive-letter root + raw volume open succeeds. Result
-	 * cached per mount path.
+	 * True iff the volume can be scanned via MFT: Windows + NTFS + the root directory of a local drive-letter volume +
+	 * raw volume open succeeds.
+	 * <p>A folder is never eligible, even on an NTFS drive. The enumeration is volume-wide and registers the scan root
+	 * under the NTFS root directory's file ID, so scanning {@code C:\Users} this way would report all of {@code C:}
+	 * underneath that folder, with paths that do not exist. Folder targets fall back to
+	 * {@link ParallelDirectoryScanner}.
+	 * <p>The result is cached per drive letter, together with the identity of the volume it was measured on. A letter
+	 * that has since been given to another volume (a different disk, a {@code subst} mapping) is probed again, and a
+	 * scan that fails drops the entry; see {@link #enumerateAndBuild}.
 	 */
 	public static boolean canScan(Volume v) {
 		if (!isAvailable())
 			return false;
-		if (v == null || v.fsType() == null || !"NTFS".equalsIgnoreCase(v.fsType()))
-			return false;
-		String key = v.root().toAbsolutePath().toString();
-		String drive = driveLetterFromRoot(key);
+		String drive = eligibleDriveLetter(v);
 		if (drive == null)
 			return false;
-		Boolean cached = CAN_SCAN_CACHE.get(key);
-		if (cached != null)
-			return cached;
+		String identity = volumeIdentity(v);
+		ProbeResult cached = CAN_SCAN_CACHE.get(drive);
+		if (cached != null && cached.volumeIdentity().equals(identity))
+			return cached.canScan();
 		boolean ok = probeVolumeOpen(drive);
-		CAN_SCAN_CACHE.put(key, ok);
-		LOG.fine(() -> "canScan: " + key + " (drive=" + drive + ") -> " + ok);
+		CAN_SCAN_CACHE.put(drive, new ProbeResult(identity, ok));
+		LOG.fine(() -> "canScan: " + drive + ":\\ -> " + ok);
 		return ok;
+	}
+
+	/**
+	 * The drive letter to scan for {@code v}, or {@code null} when {@code v} cannot be an MFT scan target: not NTFS,
+	 * not flagged as a volume root, a network drive, or not the root directory of a drive-letter volume. Pure decision
+	 * logic with no Win32 calls, so it runs (and is tested) on a regular JVM.
+	 * <p>Both the flag and the path are required. The flag says the caller resolved the target as a mounted volume
+	 * rather than a folder inside one; the path check holds regardless of how the {@link Volume} was built, and also
+	 * excludes volumes mounted on a folder, which {@link #openVolume} cannot address by drive letter.
+	 * <p>A drive letter mapped to a Windows share reports NTFS as well. Its storage profile rules it out here when
+	 * the profile is already known; {@link #isRemoteDrive} rules it out when it is not.
+	 */
+	static String eligibleDriveLetter(Volume v) {
+		if (v == null || v.root() == null || v.fsType() == null || !"NTFS".equalsIgnoreCase(v.fsType()))
+			return null;
+		if (!v.volumeRoot() || v.storageProfile() == StorageProfile.NETWORK)
+			return null;
+		return volumeRootDriveLetter(v.root());
+	}
+
+	/**
+	 * The upper-case drive letter of {@code root} iff it is the root directory of a drive-letter volume, written as
+	 * an absolute path ({@code C:\}), else {@code null}. {@code C:\Users} and UNC roots such as
+	 * {@code \\server\share\} yield {@code null}.
+	 * <p>A path that is not absolute is rejected without being resolved. On Windows {@code \} means the root of the
+	 * drive the process was started on, and {@code D:} the current directory on {@code D:}, which is {@code D:\}
+	 * unless the process has recorded another one. Both can therefore resolve to a drive root, but which one depends
+	 * on process state rather than on the target. Resolving also touches the drive: for a drive-relative path on a
+	 * letter with nothing mounted, {@link Path#toAbsolutePath()} throws {@link java.io.IOError}.
+	 */
+	static String volumeRootDriveLetter(Path root) {
+		if (root == null || !root.isAbsolute())
+			return null;
+		Path normalized = root.normalize();
+		if (normalized.getParent() != null)
+			return null;
+		return driveLetterOfRootPath(normalized.toString());
+	}
+
+	/**
+	 * What tells one volume from another behind the same drive letter, as far as a {@link Volume} can say without
+	 * touching the disk: its label or device name, and its capacity. Free and used space are left out because they
+	 * change while the volume stays the same.
+	 */
+	static String volumeIdentity(Volume v) {
+		return v.deviceName() + "|" + v.totalBytes();
+	}
+
+	/**
+	 * True iff {@code drive} is mapped to a network share, by the same {@code GetDriveTypeW} test
+	 * {@link Win32StorageProbe} uses to classify network drives without opening the volume. The root of such a drive
+	 * must not even be opened here: that is a network round trip on the caller's thread, which is the JavaFX thread
+	 * when the picker asks, and it blocks for as long as an unreachable server takes to time out. Nothing else rules a
+	 * mapped drive out before that point: it reports NTFS when the server does, its root path is a drive root, and if
+	 * the share is the root of the remote volume its file ID is the NTFS root directory's too.
+	 */
+	private static boolean isRemoteDrive(String drive) {
+		CCharPointer rootBuf = Win32.allocWideString(drive + ":\\");
+		try {
+			return Win32.GetDriveTypeW(rootBuf) == DRIVE_REMOTE;
+		} finally {
+			UnmanagedMemory.free(rootBuf);
+		}
+	}
+
+	/**
+	 * String half of {@link #volumeRootDriveLetter(Path)}: accepts exactly {@code X:\} and nothing longer, so a path
+	 * that merely starts with a drive letter is rejected. Kept separate from the {@link Path} handling so the rule can
+	 * be tested on any operating system.
+	 */
+	static String driveLetterOfRootPath(String rootPath) {
+		if (rootPath == null || rootPath.length() != 3)
+			return null;
+		char c = rootPath.charAt(0);
+		if (rootPath.charAt(1) != ':' || rootPath.charAt(2) != '\\')
+			return null;
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+			return String.valueOf(Character.toUpperCase(c));
+		return null;
+	}
+
+	/** True iff a 128-bit file ID, given as its low and high 64 bits, is the NTFS root directory's. */
+	static boolean isNtfsRootFileId(long low, long high) {
+		return low == ROOT_FILE_ID && high == 0L;
+	}
+
+	/**
+	 * True iff {@code h} is open on the NTFS root directory, i.e. its file ID is {@link #ROOT_FILE_ID}. A drive-letter
+	 * root is not always that directory: the root of a {@code subst} drive is an ordinary folder on some other volume,
+	 * yet it reports NTFS and has no parent path. Enumerating through such a handle returns the MFT of the whole
+	 * underlying volume, which would then be attached underneath the mapped folder. Returns {@code false} when the ID
+	 * cannot be read, so an unverifiable root is never scanned this way.
+	 * <pre>
+	 *   FILE_ID_INFO (24 bytes):
+	 *     +0  ULONGLONG   VolumeSerialNumber
+	 *     +8  FILE_ID_128 FileId   ← NTFS: the 64-bit file reference number in the low 8 bytes, high 8 bytes zero
+	 * </pre>
+	 */
+	private static boolean isNtfsRootDirectory(HANDLE h, String drive) {
+		Pointer info = UnmanagedMemory.malloc(FILE_ID_INFO_SIZE);
+		try {
+			int ok = Win32.GetFileInformationByHandleEx(h, FILE_ID_INFO, info, FILE_ID_INFO_SIZE);
+			if (ok == 0) {
+				int err = Win32.GetLastError();
+				LOG.fine(() -> "isNtfsRootDirectory: " + drive + ":\\ file ID query failed, err=" + err);
+				return false;
+			}
+			long low = info.readLong(8);
+			long high = info.readLong(16);
+			boolean isRoot = isNtfsRootFileId(low, high);
+			// Same 128-bit rendering as `fsutil file queryfileid`, so the two can be compared directly.
+			LOG.fine(() -> "isNtfsRootDirectory: " + drive + ":\\ file ID 0x" + String.format("%016X%016X", high, low)
+					+ (isRoot ? " is the NTFS root directory"
+					: " is not the NTFS root directory (subst drive or other redirected root)"));
+			return isRoot;
+		} finally {
+			UnmanagedMemory.free(info);
+		}
 	}
 
 	/**
 	 * Probes whether {@code FSCTL_ENUM_USN_DATA} actually works on this volume. Just opening {@code C:\} succeeds even
 	 * without admin (you have normal read access to the root), so we have to issue the real IOCTL to find out — opening
-	 * alone gives a false positive and the scan would later fail with {@code ERROR_ACCESS_DENIED} mid-flight.
+	 * alone gives a false positive and the scan would later fail with {@code ERROR_ACCESS_DENIED} mid-flight. The
+	 * opened root must also be the NTFS root directory; see {@link #isNtfsRootDirectory}.
 	 */
 	private static boolean probeVolumeOpen(String drive) {
+		if (isRemoteDrive(drive)) {
+			LOG.fine(() -> "probeVolumeOpen: " + drive + ": is a network drive, not opened");
+			return false;
+		}
 		ensurePrivilegesEnabled();
 		HANDLE h = openVolume(drive);
 		if (h.isNull() || h.equal(Win32.invalidHandleValue()))
@@ -294,6 +441,8 @@ public final class MftScanner implements Scanner {
 		Pointer inBuf = UnmanagedMemory.malloc(24);
 		Pointer outBuf = UnmanagedMemory.malloc(1024);
 		try {
+			if (!isNtfsRootDirectory(h, drive))
+				return false;
 			inBuf.writeLong(0, 0L);              // StartFRN
 			inBuf.writeLong(8, 0L);              // LowUsn
 			inBuf.writeLong(16, Long.MAX_VALUE); // HighUsn
@@ -315,19 +464,6 @@ public final class MftScanner implements Scanner {
 			UnmanagedMemory.free(outBuf);
 			Win32.CloseHandle(h);
 		}
-	}
-
-	private static String driveLetterFromRoot(String rootPath) {
-		if (rootPath == null || rootPath.length() < 2)
-			return null;
-		if (rootPath.startsWith("\\\\"))
-			return null;
-		char c = rootPath.charAt(0);
-		if (rootPath.charAt(1) != ':')
-			return null;
-		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
-			return String.valueOf(Character.toUpperCase(c));
-		return null;
 	}
 
 	// ── Privilege enablement ──────────────────────────────────────────────
@@ -666,16 +802,51 @@ public final class MftScanner implements Scanner {
 		}
 	}
 
+	/**
+	 * Runs the scan for {@code rootPath}. A scan that fails also drops the drive's entry from the {@link #canScan}
+	 * cache: the failure contradicts the cached answer (the letter may have been remapped to a {@code subst} folder,
+	 * another disk or a network share, or the volume may be gone), so the next attempt has to probe again. Otherwise
+	 * every rescan would pick this scanner again and fail the same way instead of falling back.
+	 */
 	private void enumerateAndBuild(Path rootPath, DirectoryNode root, ScanListener listener) {
-		String drive = driveLetterFromRoot(rootPath.toAbsolutePath().toString());
+		String drive = volumeRootDriveLetter(rootPath);
 		if (drive == null) {
-			throw new IllegalStateException("MftScanner only supports drive-letter roots; got " + rootPath);
+			throw new IllegalStateException(
+					"MftScanner only scans the root directory of a drive-letter volume; got " + rootPath);
+		}
+		try {
+			enumerateDrive(drive, rootPath, root, listener);
+		} catch (RuntimeException | Error e) {
+			// A cancelled scan fails because it was cancelled, which says nothing about the drive.
+			if (!cancelled)
+				CAN_SCAN_CACHE.remove(drive);
+			throw e;
+		}
+	}
+
+	/**
+	 * Opens {@code drive}'s root directory and scans the volume. Repeats what {@link #canScan} checks, because nothing
+	 * forces a caller through {@code canScan} first, and because its answer is cached while a drive letter can be
+	 * remapped under a running app.
+	 */
+	private void enumerateDrive(String drive, Path rootPath, DirectoryNode root, ScanListener listener) {
+		// Process-wide and idempotent; canScan has normally done it already. Without it the size lookups would run
+		// with SeBackupPrivilege present in an elevated token but not enabled, and they rely on it to open folders
+		// that the caller's own access rights do not cover.
+		ensurePrivilegesEnabled();
+		if (isRemoteDrive(drive)) {
+			throw new IllegalStateException(drive + ":\\ is a network drive, so it cannot be scanned through the MFT.");
 		}
 		LOG.fine(() -> "enumerateMft: opening " + drive + ":\\ (NTFS root directory)");
 		HANDLE h = openVolume(drive);
 		if (h.isNull() || h.equal(Win32.invalidHandleValue())) {
 			throw new RuntimeException(
 					"Could not open volume " + drive + ": for raw read. Run DiskSpace as administrator (or with SeBackupPrivilege) to use the MFT scanner.");
+		}
+		if (!isNtfsRootDirectory(h, drive)) {
+			Win32.CloseHandle(h);
+			throw new IllegalStateException(drive
+					+ ":\\ is not the root directory of an NTFS volume (a subst drive, for example), so it cannot be scanned through the MFT.");
 		}
 		ExecutorService workers;
 		try {

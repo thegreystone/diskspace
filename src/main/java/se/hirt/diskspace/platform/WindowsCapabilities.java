@@ -55,8 +55,8 @@ public final class WindowsCapabilities {
 	/**
 	 * MFT scanner provider — wraps {@link MftScanner} as a {@link ScannerProvider} so cross-platform code in
 	 * {@code Scanner.forVolume} can select it generically. Only matches {@link ScanStrategy#AUTO} and
-	 * {@link ScanStrategy#MFT}; {@code canScan} delegates to the NTFS+drive-letter+admin probe in
-	 * {@link MftScanner#canScan(Volume)}.
+	 * {@link ScanStrategy#MFT}; {@code canScan} delegates to the NTFS + volume-root + admin probe in
+	 * {@link MftScanner#canScan(Volume)}, so a folder target falls through to the parallel provider.
 	 */
 	public static ScannerProvider mftScannerProvider() {
 		return new ScannerProvider() {
