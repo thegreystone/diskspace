@@ -46,6 +46,7 @@ import se.hirt.diskspace.scan.Win32.HANDLE;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -913,7 +914,9 @@ public final class MftScanner implements Scanner {
 				wantedById.put(r.fileId(), r);
 			volume.lookupDirectorySizes(directoryId, wantedById, (file, size) -> {
 				parent.addFile(size);
-				if (size >= LARGE_FILE_THRESHOLD_BYTES) {
+				// A large file is listed by name only if that name leads to it: the UI builds its path from the
+				// directory's path and the name. Otherwise its bytes join the smaller files.
+				if (size >= LARGE_FILE_THRESHOLD_BYTES && childPath(parent.path(), file.name()) != null) {
 					parent.addLargeFile(file.name(), size);
 				} else {
 					parent.addSmallerFileBytes(size);
@@ -1050,8 +1053,7 @@ public final class MftScanner implements Scanner {
 			return;
 		}
 		if (rec.isDirectory()) {
-			Path childPath = parent.path() != null ? parent.path().resolve(rec.name()) : null;
-			DirectoryNode node = parent.addChild(rec.name(), childPath);
+			DirectoryNode node = parent.addChild(rec.name(), childPath(parent.path(), rec.name()));
 			state.nodesByFileId.put(rec.fileId(), node);
 			drainOrphans(rec.fileId(), state);
 			node.markDone(); // tree-structurally complete; size aggregation continues via addFile walks
@@ -1059,6 +1061,30 @@ public final class MftScanner implements Scanner {
 			// Group files by parent — we'll dispatch one bulk-size-lookup task per directory
 			// once enumeration is done, which is dramatically cheaper than 3 syscalls per file.
 			state.filesByParentId.computeIfAbsent(rec.parentId(), k -> new ArrayList<>()).add(rec);
+		}
+	}
+
+	/**
+	 * The path of the entry {@code name} in the directory {@code parent}, or {@code null} if the JDK has no path that
+	 * means this entry. NTFS stores names that Win32 does not accept, and other systems that mount the volume create
+	 * them. {@link Path} refuses some (a trailing space, a colon, a control character) and reads others as more than
+	 * a name; Win32 rewrites the rest (it drops a trailing dot, so {@code work.} would lead to its sibling
+	 * {@code work}).
+	 * <p>
+	 * A directory without a path keeps its place in the tree, and its sizes, which are looked up by file ID. It cannot
+	 * be listed or staged, and nothing below it has a path either.
+	 */
+	static Path childPath(Path parent, String name) {
+		if (parent == null || name.endsWith(".") || name.endsWith(" "))
+			return null;
+		try {
+			Path child = parent.resolve(name);
+			// The last name of the result has to be the name asked for, unchanged. "D:" would be a drive without a
+			// name, "a\b" two names, and "a\" the name "a".
+			Path last = child.getFileName();
+			return last != null && name.equals(last.toString()) ? child : null;
+		} catch (InvalidPathException e) {
+			return null;
 		}
 	}
 
@@ -1112,7 +1138,10 @@ public final class MftScanner implements Scanner {
 
 		/**
 		 * Lists directory {@code directoryId} and reports the size of each entry whose file ID is a key of
-		 * {@code wantedById}. A directory that cannot be opened reports nothing.
+		 * {@code wantedById}, once per file. A directory that cannot be opened reports nothing.
+		 * <p>
+		 * The map is used up: an implementation may remove what it has reported, so pass one that is not needed
+		 * afterwards.
 		 */
 		void lookupDirectorySizes(long directoryId, Map<Long, MftRecord> wantedById, SizeSink sink);
 
@@ -1479,7 +1508,9 @@ public final class MftScanner implements Scanner {
 
 	/**
 	 * Walks a chained sequence of {@code FILE_ID_BOTH_DIR_INFO} records in {@code buf}, and for any entry whose FileId
-	 * is in {@code wantedById} reports the entry's EndOfFile size to {@code sink}.
+	 * is in {@code wantedById} reports the entry's EndOfFile size to {@code sink} and takes the FileId out of the map.
+	 * A file with several hard links in the directory is listed once per link, with the same FileId each time; it is
+	 * reported for the first, also when the others arrive in a later buffer of the same listing.
 	 * <pre>
 	 *   FILE_ID_BOTH_DIR_INFO layout (chained via NextEntryOffset):
 	 *     +0   DWORD NextEntryOffset
@@ -1510,7 +1541,7 @@ public final class MftScanner implements Scanner {
 			// Skip subdirectories and reparse points — we only want files here.
 			if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0) {
 				long fileId = buf.getLong(offset + 96);
-				MftRecord rec = wantedById.get(fileId);
+				MftRecord rec = wantedById.remove(fileId);
 				if (rec != null)
 					sink.fileSize(rec, buf.getLong(offset + 40));
 			}

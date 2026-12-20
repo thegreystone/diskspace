@@ -29,6 +29,8 @@
 package se.hirt.diskspace.scan;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import se.hirt.diskspace.model.DirectoryNode;
 import se.hirt.diskspace.scan.MftScanner.BuildState;
 import se.hirt.diskspace.scan.MftScanner.MftRecord;
@@ -213,6 +215,43 @@ class MftRecordParserTest {
 	}
 
 	@Test
+	void fileWithSeveralLinksInOneDirectoryIsReportedOnce() {
+		// Hard links to one file in the same directory: one entry per link, the same FileId in each.
+		ByteBuffer buf = buffer(2048);
+		int offset = 0;
+		offset += putDirEntry(buf, offset, false, 23L, FILE_ATTRIBUTE_ARCHIVE, 500L, 4_096L, "git.exe");
+		offset += putDirEntry(buf, offset, false, 23L, FILE_ATTRIBUTE_ARCHIVE, 500L, 4_096L, "git-add.exe");
+		offset += putDirEntry(buf, offset, false, 24L, FILE_ATTRIBUTE_ARCHIVE, 9L, 4_096L, "other.bin");
+		putDirEntry(buf, offset, true, 23L, FILE_ATTRIBUTE_ARCHIVE, 500L, 4_096L, "git-commit.exe");
+		MftRecord linked = file(23L, "git.exe");
+		MftRecord other = file(24L, "other.bin");
+		Map<Long, MftRecord> wanted = wantedById(linked, other);
+
+		List<MftRecord> reported = new ArrayList<>();
+		MftScanner.consumeDirEntries(buf, wanted, (rec, size) -> reported.add(rec));
+
+		assertEquals(List.of(linked, other), reported);
+		assertTrue(wanted.isEmpty(), "what has been reported is taken out of the map");
+	}
+
+	@Test
+	void fileWhoseSecondLinkArrivesInALaterBufferIsNotReportedAgain() {
+		// One directory listing comes in as many buffers as it needs; the same map is used for all of them.
+		ByteBuffer first = buffer(512);
+		putDirEntry(first, 0, true, 25L, FILE_ATTRIBUTE_ARCHIVE, 500L, 4_096L, "tool.exe");
+		ByteBuffer second = buffer(512);
+		putDirEntry(second, 0, true, 25L, FILE_ATTRIBUTE_ARCHIVE, 500L, 4_096L, "tool-alias.exe");
+		MftRecord linked = file(25L, "tool.exe");
+		Map<Long, MftRecord> wanted = wantedById(linked);
+
+		List<MftRecord> reported = new ArrayList<>();
+		MftScanner.consumeDirEntries(first, wanted, (rec, size) -> reported.add(rec));
+		MftScanner.consumeDirEntries(second, wanted, (rec, size) -> reported.add(rec));
+
+		assertEquals(List.of(linked), reported);
+	}
+
+	@Test
 	void directoryListingLeavesOutSubdirectoriesAndReparsePoints() {
 		ByteBuffer buf = buffer(2048);
 		int offset = 0;
@@ -355,6 +394,60 @@ class MftRecordParserTest {
 		assertSame(innerNode, state.nodesByFileId.get(101L));
 		assertEquals(List.of(file), state.filesByParentId.get(101L));
 		assertTrue(state.orphansByParentId.isEmpty());
+	}
+
+	@Test
+	void directoryWithANameThatCannotBeAPathKeepsItsPlaceInTheTree() {
+		// NTFS stores a name that ends in a space; on Windows the JDK refuses to build a path from it.
+		BuildState state = newState();
+		MftRecord odd = directory(140L, MftScanner.ROOT_FILE_ID, "trailing space ");
+		MftRecord inner = directory(141L, 140L, "inner");
+		MftRecord file = file(142L, 141L, "deep.txt");
+
+		MftScanner.handleRecord(odd, state);
+		MftScanner.handleRecord(inner, state);
+		MftScanner.handleRecord(file, state);
+
+		DirectoryNode oddNode = state.root.children().get(0);
+		DirectoryNode innerNode = oddNode.children().get(0);
+		assertEquals("trailing space ", oddNode.name());
+		assertNull(oddNode.path());
+		assertEquals("inner", innerNode.name());
+		assertNull(innerNode.path(), "nothing below a directory without a path has one");
+		// Sizes are looked up by file ID, so the file is still charged to its directory.
+		assertEquals(List.of(file), state.filesByParentId.get(141L));
+	}
+
+	@Test
+	void childHasAPathOnlyIfTheNameLeadsToIt() {
+		Path parent = Path.of("root", "dir");
+
+		assertEquals(parent.resolve("plain.txt"), MftScanner.childPath(parent, "plain.txt"));
+		assertEquals(parent.resolve(".hidden"), MftScanner.childPath(parent, ".hidden"));
+		assertEquals(parent.resolve("two words"), MftScanner.childPath(parent, "two words"));
+
+		assertNull(MftScanner.childPath(null, "plain.txt"), "no parent path");
+		// Win32 drops a trailing dot or space: "work." would lead to its sibling "work".
+		assertNull(MftScanner.childPath(parent, "work."));
+		assertNull(MftScanner.childPath(parent, "work.."));
+		assertNull(MftScanner.childPath(parent, "work "));
+		// Read as two names, and as another name than the one asked for.
+		assertNull(MftScanner.childPath(parent, "a/b"));
+		assertNull(MftScanner.childPath(parent, "a/"));
+	}
+
+	@Test
+	@EnabledOnOs(OS.WINDOWS)
+	void childWithANameWindowsCannotParseHasNoPath() {
+		Path parent = Path.of("C:\\root\\dir");
+		String[] names = {
+				"a<b", "a>b", "a:b", "a\"b", "a|b", "a?b", "a*b", "tab\there", "a\\b", "a\\",
+				"D:",  // read as a drive, which would lead out of the tree altogether
+		};
+		for (String name : names) {
+			assertNull(MftScanner.childPath(parent, name), name);
+		}
+		assertEquals(Path.of("C:\\root\\dir\\ok"), MftScanner.childPath(parent, "ok"));
 	}
 
 	@Test

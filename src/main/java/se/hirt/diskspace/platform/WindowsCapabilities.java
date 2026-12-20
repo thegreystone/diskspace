@@ -30,13 +30,30 @@ package se.hirt.diskspace.platform;
 
 import org.graalvm.nativeimage.Platform;
 import org.graalvm.nativeimage.Platforms;
+import org.graalvm.nativeimage.UnmanagedMemory;
+import org.graalvm.nativeimage.c.type.CCharPointer;
+import org.graalvm.nativeimage.c.type.CIntPointer;
+import org.graalvm.nativeimage.c.type.CTypeConversion;
+import org.graalvm.word.Pointer;
+import org.graalvm.word.WordFactory;
 import se.hirt.diskspace.model.StorageProfile;
 import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.scan.*;
 
+import java.io.IOError;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.FileStore;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Windows-only implementations of the platform abstractions. The whole class is annotated {@code @Platforms(WINDOWS)}
@@ -135,6 +152,335 @@ public final class WindowsCapabilities {
 	}
 
 	static Capabilities.FileInspector fileInspector() {
-		return DefaultFileInspector.INSTANCE;
+		return new WindowsFileInspector(WindowsCapabilities::readReparseDirectory);
+	}
+
+	// ── File inspector ────────────────────────────────────────────────────
+
+	static final int FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+	/** Junctions and mounted folders (volume mount points) share this tag; only the target tells them apart. */
+	static final int IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003;
+	static final int IO_REPARSE_TAG_SYMLINK = 0xA000000C;
+	/**
+	 * Cloud Files placeholders (OneDrive and other sync providers). The sixteen tags {@code IO_REPARSE_TAG_CLOUD} to
+	 * {@code IO_REPARSE_TAG_CLOUD_F} differ only in the bits of {@link #IO_REPARSE_TAG_CLOUD_MASK}.
+	 */
+	static final int IO_REPARSE_TAG_CLOUD = 0x9000001A;
+	static final int IO_REPARSE_TAG_CLOUD_MASK = 0x0000F000;
+
+	/** {@code MAXIMUM_REPARSE_DATA_BUFFER_SIZE}: no reparse point holds more than this. */
+	private static final int REPARSE_DATA_BUFFER_SIZE = 16 * 1024;
+	/** Offset of {@code PathBuffer} in the mount point variant of {@code REPARSE_DATA_BUFFER}. */
+	private static final int MOUNT_POINT_PATH_BUFFER_OFFSET = 16;
+	/** {@code FILE_INFO_BY_HANDLE_CLASS.FileAttributeTagInfo}: returns FILE_ATTRIBUTE_TAG_INFO. */
+	private static final int FILE_ATTRIBUTE_TAG_INFO = 9;
+	/** {@code CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 42, METHOD_BUFFERED, FILE_ANY_ACCESS)}. */
+	private static final int FSCTL_GET_REPARSE_POINT = 0x000900A8;
+	private static final int FILE_READ_ATTRIBUTES = 0x0080;
+	private static final int FILE_SHARE_ALL = 0x1 | 0x2 | 0x4; // read, write, delete
+	private static final int OPEN_EXISTING = 3;
+	/** Needed to open a directory at all. */
+	private static final int FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+	/** Opens the reparse point itself instead of what it leads to. */
+	private static final int FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+
+	private static final Logger LOG = Logger.getLogger(WindowsCapabilities.class.getName());
+
+	/**
+	 * What the file system reports for one directory that carries a reparse point.
+	 *
+	 * @param fileAttributes
+	 * 		the {@code FILE_ATTRIBUTE_*} bits of the entry itself
+	 * @param reparseTag
+	 * 		its reparse tag
+	 * @param substituteName
+	 * 		for {@link #IO_REPARSE_TAG_MOUNT_POINT} the path the entry leads to, as stored ({@code \??\C:\Target}, or
+	 * 		{@code \??\Volume{GUID}\} for a mounted folder); {@code null} if it could not be read, and for every
+	 * 		other tag
+	 */
+	record ReparseDirectory(int fileAttributes, int reparseTag, String substituteName) {
+	}
+
+	/** Reads a {@link ReparseDirectory} from the file system. The seam that lets the inspector run on a JVM. */
+	@FunctionalInterface
+	interface ReparseReader {
+		/**
+		 * @return what the file system reports for {@code directory} itself, without following it; {@code null} if it
+		 * 		cannot be opened or queried
+		 */
+		ReparseDirectory read(Path directory);
+	}
+
+	/**
+	 * The Windows {@link Capabilities.FileInspector}. Listing and single-file inspection are still the portable ones;
+	 * what is Windows-specific is {@link #classifyForPermanentDelete}.
+	 * <p>
+	 * An entry whose path holds a name that Win32 would rewrite (see {@link #win32KeepsEveryName}) is refused with
+	 * {@link DeleteClassification#UNKNOWN_BOUNDARY} before anything else is looked at, whatever kind of entry it is:
+	 * the caller's attributes, and the delete it is about to make, belong to another entry.
+	 * <p>
+	 * On Windows a path leaves the volume of its parent directory only through a reparse point, and only a directory
+	 * can lead a recursive delete anywhere. So the attributes the caller has already read settle almost every entry
+	 * without a system call: a symbolic link is unlinked, and anything else that is not a directory with a reparse
+	 * point is an ordinary entry. For the remaining directories the reparse tag is read from the entry itself, and
+	 * the answer is taken from a short list of tags whose meaning is known:
+	 * <ul>
+	 * <li>a symbolic link, or a junction to a folder: {@link DeleteClassification#REDIRECTING_LINK};</li>
+	 * <li>a mounted folder, which is a junction whose target is a volume: {@link DeleteClassification#MOUNT_BOUNDARY};
+	 * </li>
+	 * <li>a Cloud Files placeholder, whose children are stored in the directory itself:
+	 * {@link DeleteClassification#OWNED_ENTRY};</li>
+	 * <li>any other tag, and anything that cannot be read: {@link DeleteClassification#UNKNOWN_BOUNDARY}. A delete
+	 * that is refused can be repeated with another tool; one that went too far cannot be undone.</li>
+	 * </ul>
+	 * The reference file system the caller passes is required to be present, as the contract demands, but is not
+	 * compared with anything: the reparse point is the boundary, and it says more than a comparison of volumes could.
+	 */
+	static final class WindowsFileInspector implements Capabilities.FileInspector {
+		private final ReparseReader reader;
+
+		WindowsFileInspector(ReparseReader reader) {
+			this.reader = Objects.requireNonNull(reader, "reader");
+		}
+
+		@Override
+		public List<ListedFile> listFiles(Path dir, boolean preferPhysicalSize) throws IOException {
+			return DefaultFileInspector.INSTANCE.listFiles(dir, preferPhysicalSize);
+		}
+
+		@Override
+		public ListedFile inspectFile(Path file, boolean preferPhysicalSize) throws IOException {
+			return DefaultFileInspector.INSTANCE.inspectFile(file, preferPhysicalSize);
+		}
+
+		@Override
+		public DeleteClassification classifyForPermanentDelete(
+				Path deleteRoot,
+				FileStore parentRefStore,
+				long parentRefDev,
+				Set<Path> activeMountPoints,
+				Path entry,
+				BasicFileAttributes attrs) {
+			if (deleteRoot == null || parentRefStore == null || activeMountPoints == null
+					|| entry == null || attrs == null) {
+				return DeleteClassification.UNKNOWN_BOUNDARY;
+			}
+			// Before anything else: is this the entry the caller means? The JDK read the caller's attributes and
+			// will carry out the delete, and it hands the path to Win32, which drops a dot or a space from the end
+			// of a name. Asked for "work.", both act on its sibling "work", whatever kind of entry either is.
+			Path absolute;
+			try {
+				absolute = entry.toAbsolutePath().normalize();
+			} catch (RuntimeException | IOError e) {
+				LOG.log(Level.FINE, "classifyForPermanentDelete: no absolute path for " + entry, e);
+				return DeleteClassification.UNKNOWN_BOUNDARY;
+			}
+			if (!win32KeepsEveryName(absolute)) {
+				LOG.fine(() -> "classifyForPermanentDelete: " + entry + " has a name Win32 rewrites -> "
+						+ DeleteClassification.UNKNOWN_BOUNDARY);
+				return DeleteClassification.UNKNOWN_BOUNDARY;
+			}
+			if (attrs.isSymbolicLink()) {
+				return DeleteClassification.REDIRECTING_LINK;
+			}
+			// Empty on Windows today; honoured in case a caller ever has a mount table to pass.
+			if (!activeMountPoints.isEmpty() && activeMountPoints.contains(absolute)) {
+				return DeleteClassification.MOUNT_BOUNDARY;
+			}
+			// Unlinking something that is not a directory never recurses, and a directory without a reparse point is
+			// on the volume of its parent. Windows reports a reparse point that is not a symbolic link as "other".
+			if (!attrs.isDirectory() || !attrs.isOther()) {
+				return DeleteClassification.OWNED_ENTRY;
+			}
+			ReparseDirectory found;
+			try {
+				found = reader.read(entry);
+			} catch (RuntimeException | IOError e) {
+				LOG.log(Level.FINE, "classifyForPermanentDelete: could not read the reparse point of " + entry, e);
+				found = null;
+			}
+			DeleteClassification classification = classifyReparseDirectory(found);
+			ReparseDirectory logged = found;
+			LOG.fine(() -> "classifyForPermanentDelete: " + entry + " " + describe(logged) + " -> " + classification);
+			return classification;
+		}
+	}
+
+	/** The answer for a directory that the caller's attributes show to carry a reparse point. */
+	static Capabilities.FileInspector.DeleteClassification classifyReparseDirectory(ReparseDirectory found) {
+		// The caller saw a reparse point. If the entry cannot be read, or has none now, it is not what the caller
+		// saw, and nobody knows what it is.
+		if (found == null || (found.fileAttributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+			return Capabilities.FileInspector.DeleteClassification.UNKNOWN_BOUNDARY;
+		}
+		int tag = found.reparseTag();
+		if (tag == IO_REPARSE_TAG_SYMLINK) {
+			return Capabilities.FileInspector.DeleteClassification.REDIRECTING_LINK;
+		}
+		if (tag == IO_REPARSE_TAG_MOUNT_POINT) {
+			if (found.substituteName() == null) {
+				return Capabilities.FileInspector.DeleteClassification.UNKNOWN_BOUNDARY;
+			}
+			return isVolumeMountTarget(found.substituteName())
+					? Capabilities.FileInspector.DeleteClassification.MOUNT_BOUNDARY
+					: Capabilities.FileInspector.DeleteClassification.REDIRECTING_LINK;
+		}
+		if ((tag & ~IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD) {
+			return Capabilities.FileInspector.DeleteClassification.OWNED_ENTRY;
+		}
+		return Capabilities.FileInspector.DeleteClassification.UNKNOWN_BOUNDARY;
+	}
+
+	/**
+	 * Whether a junction's substitute name is a volume, which makes the junction a mounted folder:
+	 * {@code \??\Volume{GUID}}, followed by at most one backslash. A path below a volume named this way
+	 * ({@code \??\Volume{GUID}\folder}) is a junction to that folder.
+	 */
+	static boolean isVolumeMountTarget(String substituteName) {
+		String prefix = "\\??\\Volume{";
+		if (substituteName == null || !substituteName.regionMatches(true, 0, prefix, 0, prefix.length())) {
+			return false;
+		}
+		int close = substituteName.indexOf('}', prefix.length());
+		if (close < 0) {
+			return false;
+		}
+		String rest = substituteName.substring(close + 1);
+		return rest.isEmpty() || rest.equals("\\");
+	}
+
+	/**
+	 * Extracts the substitute name from what {@code FSCTL_GET_REPARSE_POINT} returned for a mount point, of which the
+	 * first {@code returned} bytes are valid. Returns {@code null} for another tag and for lengths that do not fit.
+	 * <pre>
+	 *   REPARSE_DATA_BUFFER, mount point variant:
+	 *     +0  ULONG  ReparseTag
+	 *     +4  USHORT ReparseDataLength       (bytes that follow the 8-byte header)
+	 *     +6  USHORT Reserved
+	 *     +8  USHORT SubstituteNameOffset    (bytes, relative to PathBuffer)
+	 *     +10 USHORT SubstituteNameLength    (bytes, without a terminator)
+	 *     +12 USHORT PrintNameOffset
+	 *     +14 USHORT PrintNameLength
+	 *     +16 WCHAR  PathBuffer[]
+	 * </pre>
+	 */
+	static String mountPointSubstituteName(ByteBuffer data, int returned) {
+		int end = Math.min(returned, data.limit());
+		if (end < MOUNT_POINT_PATH_BUFFER_OFFSET || data.getInt(0) != IO_REPARSE_TAG_MOUNT_POINT) {
+			return null;
+		}
+		int dataEnd = 8 + (data.getShort(4) & 0xFFFF);
+		if (dataEnd > end) {
+			return null;
+		}
+		int nameStart = MOUNT_POINT_PATH_BUFFER_OFFSET + (data.getShort(8) & 0xFFFF);
+		int nameLength = data.getShort(10) & 0xFFFF;
+		if (nameLength == 0 || (nameLength & 1) != 0 || nameLength > dataEnd - nameStart) {
+			return null;
+		}
+		byte[] name = new byte[nameLength];
+		data.get(nameStart, name, 0, nameLength);
+		return new String(name, StandardCharsets.UTF_16LE);
+	}
+
+	/**
+	 * Whether Win32 passes every name in {@code path} to the file system as it is. Unless a path carries the
+	 * {@code \\?\} prefix, Win32 drops a dot or a space from the end of a name, so {@code C:\dir\name.} means the
+	 * entry {@code name}, which can exist beside one that really is called {@code name.}. The JDK lists both names
+	 * but can reach only the first: it hands short paths to Win32 as they are, and long ones after the same rewriting.
+	 */
+	static boolean win32KeepsEveryName(Path path) {
+		for (Path name : path) {
+			String text = name.toString();
+			if (text.endsWith(".") || text.endsWith(" ")) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * {@code absolutePath} in the form that Win32 passes to the file system as it is: no 260-character limit and no
+	 * rewriting of names that end in a dot or a space. The path must be absolute and free of {@code .} and {@code ..}.
+	 */
+	static String extendedLengthPath(String absolutePath) {
+		if (absolutePath.startsWith("\\\\?\\") || absolutePath.startsWith("\\\\.\\")) {
+			return absolutePath;
+		}
+		if (absolutePath.startsWith("\\\\")) {
+			return "\\\\?\\UNC\\" + absolutePath.substring(2);
+		}
+		return "\\\\?\\" + absolutePath;
+	}
+
+	private static String describe(ReparseDirectory found) {
+		if (found == null) {
+			return "(unreadable)";
+		}
+		return String.format("attributes=0x%X tag=0x%08X%s", found.fileAttributes(), found.reparseTag(),
+				found.substituteName() == null ? "" : " target=" + found.substituteName());
+	}
+
+	/**
+	 * The production {@link ReparseReader}. Opens {@code directory} itself (never what it leads to) for nothing but its
+	 * attributes, which also works where listing is denied, as on the compatibility junctions in a user profile.
+	 */
+	private static ReparseDirectory readReparseDirectory(Path directory) {
+		CCharPointer path = Win32.allocWideString(extendedLengthPath(directory.toAbsolutePath().normalize().toString()));
+		try {
+			// One allocation for both calls: the reparse data, then the DWORD that receives its length.
+			Pointer buffer = UnmanagedMemory.malloc(REPARSE_DATA_BUFFER_SIZE + 4);
+			try {
+				Win32.HANDLE handle = openItself(path);
+				if (handle.isNull() || handle.equal(Win32.invalidHandleValue())) {
+					return null;
+				}
+				try {
+					// FILE_ATTRIBUTE_TAG_INFO: DWORD FileAttributes, DWORD ReparseTag.
+					if (queryAttributeTag(handle, buffer) == 0) {
+						return null;
+					}
+					int attributes = buffer.readInt(0);
+					int tag = buffer.readInt(4);
+					String substituteName = null;
+					if ((attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && tag == IO_REPARSE_TAG_MOUNT_POINT) {
+						CIntPointer returned = (CIntPointer) buffer.add(REPARSE_DATA_BUFFER_SIZE);
+						returned.write(0);
+						if (queryReparsePoint(handle, buffer, returned) != 0) {
+							ByteBuffer data = CTypeConversion.asByteBuffer(buffer, REPARSE_DATA_BUFFER_SIZE)
+									.order(ByteOrder.LITTLE_ENDIAN);
+							substituteName = mountPointSubstituteName(data, returned.read());
+						}
+					}
+					return new ReparseDirectory(attributes, tag, substituteName);
+				} finally {
+					close(handle);
+				}
+			} finally {
+				UnmanagedMemory.free(buffer);
+			}
+		} finally {
+			UnmanagedMemory.free(path);
+		}
+	}
+
+	// Each of the four below makes one blocking call and nothing else; see Win32.Blocking.
+
+	private static Win32.HANDLE openItself(CCharPointer path) {
+		return Win32.Blocking.CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, WordFactory.nullPointer(),
+				OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, Win32.nullHandle());
+	}
+
+	private static int queryAttributeTag(Win32.HANDLE handle, Pointer buffer) {
+		return Win32.Blocking.GetFileInformationByHandleEx(handle, FILE_ATTRIBUTE_TAG_INFO, buffer, 8);
+	}
+
+	private static int queryReparsePoint(Win32.HANDLE handle, Pointer buffer, CIntPointer returned) {
+		return Win32.Blocking.DeviceIoControl(handle, FSCTL_GET_REPARSE_POINT, WordFactory.nullPointer(), 0, buffer,
+				REPARSE_DATA_BUFFER_SIZE, returned, WordFactory.nullPointer());
+	}
+
+	private static int close(Win32.HANDLE handle) {
+		return Win32.Blocking.CloseHandle(handle);
 	}
 }

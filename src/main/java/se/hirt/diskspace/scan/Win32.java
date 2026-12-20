@@ -123,6 +123,43 @@ public final class Win32 {
 	@CFunction(value = "QueryDosDeviceW", transition = Transition.NO_TRANSITION)
 	public static native int QueryDosDeviceW(CCharPointer lpDeviceName, PointerBase lpTargetPath, int ucchMax);
 
+	// ── kernel32, for calls that may block ────────────────────────────────
+
+	/**
+	 * Some of the file calls above, bound a second time with the default {@link Transition#TO_NATIVE} transition. A
+	 * thread inside a {@code NO_TRANSITION} call counts as running Java code, so the garbage collector waits for it:
+	 * one call that hangs on a share that has gone away, or on a folder a sync provider has to fetch first, stops every
+	 * thread of the app, the UI included. With {@code TO_NATIVE} the thread is marked as being in native code for the
+	 * duration of the call and nothing waits for it.
+	 * <p>
+	 * Use these for paths the user picked, where the device behind them is unknown. Call each from a method that does
+	 * nothing but make the call (see the kernel32 comment above for why), and do not read {@link #GetLastError()}
+	 * afterwards: returning to Java can involve system calls of its own, which may have replaced the value.
+	 */
+	@Platforms(Platform.WINDOWS.class)
+	public static final class Blocking {
+
+		private Blocking() {
+		}
+
+		@CFunction(value = "CreateFileW")
+		public static native HANDLE CreateFileW(
+				CCharPointer lpFileName, int dwDesiredAccess, int dwShareMode, PointerBase lpSecurityAttributes,
+				int dwCreationDisposition, int dwFlagsAndAttributes, HANDLE hTemplateFile);
+
+		@CFunction(value = "CloseHandle")
+		public static native int CloseHandle(HANDLE hObject);
+
+		@CFunction(value = "DeviceIoControl")
+		public static native int DeviceIoControl(
+				HANDLE hDevice, int dwIoControlCode, PointerBase lpInBuffer, int nInBufferSize, PointerBase lpOutBuffer,
+				int nOutBufferSize, CIntPointer lpBytesReturned, PointerBase lpOverlapped);
+
+		@CFunction(value = "GetFileInformationByHandleEx")
+		public static native int GetFileInformationByHandleEx(
+				HANDLE hFile, int FileInformationClass, PointerBase lpFileInformation, int dwBufferSize);
+	}
+
 	// ── advapi32 ──────────────────────────────────────────────────────────
 
 	@CFunction(value = "OpenProcessToken", transition = Transition.NO_TRANSITION)
