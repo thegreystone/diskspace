@@ -196,6 +196,10 @@ public final class WindowsCapabilities {
 	private static final int FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
 	/** Opens the reparse point itself instead of what it leads to. */
 	private static final int FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+	/** Asks remote storage to leave file data where it is. */
+	private static final int FILE_FLAG_OPEN_NO_RECALL = 0x00100000;
+	private static final int METADATA_OPEN_FLAGS =
+			FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL;
 
 	private static final Logger LOG = Logger.getLogger(WindowsCapabilities.class.getName());
 
@@ -229,6 +233,8 @@ public final class WindowsCapabilities {
 	 *
 	 * @param attributes
 	 * 		its {@code FILE_ATTRIBUTE_*} bits
+	 * @param reparseTag
+	 * 		its reparse tag, or 0 if it has no reparse point
 	 * @param allocationSize
 	 * 		the bytes it occupies on the volume. Unlike a listing, a handle reports this also for a sparse file and
 	 * 		for one compressed by the Windows Overlay Filter
@@ -237,7 +243,7 @@ public final class WindowsCapabilities {
 	 * @param links
 	 * 		how many names the file has
 	 */
-	record OpenedFile(int attributes, long allocationSize, long endOfFile, int links) {
+	record OpenedFile(int attributes, int reparseTag, long allocationSize, long endOfFile, int links) {
 	}
 
 	/** Reads listings and single entries from the file system. The seam that lets the inspector run on a JVM. */
@@ -270,16 +276,18 @@ public final class WindowsCapabilities {
 	 * match the scanner that charges lengths, which reads the same JDK attributes. A caller that asks for physical
 	 * sizes has a tree from {@link MftScanner} and gets what that scanner charges:
 	 * <ul>
-	 * <li>{@link #listFiles} returns the files that the directory lists as neither a subdirectory nor a reparse
-	 * point, each with the allocation the listing reports, or with what an opened handle reports where
+	 * <li>{@link #listFiles} returns the files of the directory itself, never of what a link at that path leads to:
+	 * every entry that is neither a subdirectory nor a link ({@link MftScanner#isLink}). A file of a cloud provider
+	 * is one of them, with 0 bytes if it is online only. Each has the allocation the listing reports, or what an
+	 * opened handle reports where
 	 * {@link MftScanner#listingHidesAllocation} says the listing cannot be taken at its word. A file with several
 	 * names in the directory occupies its space once, and the scanner charges the directory once for it: the first
 	 * of its names in the listing carries the bytes, and the others are listed with 0. A listing does not say whether
 	 * a file has names in other directories, one of which may be the one that was charged for it, so every file is
 	 * {@link Accounting#SHARED_OR_APPROXIMATE}.</li>
 	 * <li>{@link #inspectFile} opens the one file and reports its allocation, as {@link Accounting#PHYSICAL_EXACT} if
-	 * it is an ordinary file with a single name now. That says nothing about the time of the scan: a file that had
-	 * another name then may have been charged to that name's directory, or not at all to this one.</li>
+	 * it is a file with a single name now, except for links and allocations that may include partially cached data
+	 * the scanner could not see. A file with another name at scan time may have been charged elsewhere.</li>
 	 * </ul>
 	 * <h3>Permanent delete</h3>
 	 * An entry whose path holds a name that Win32 would rewrite (see {@link #win32KeepsEveryName}) is refused with
@@ -339,7 +347,8 @@ public final class WindowsCapabilities {
 			}
 			Set<Long> charged = new HashSet<>();
 			for (MftScanner.ListedEntry entry : files.list(directory)) {
-				if ((entry.attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+				if ((entry.attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+						|| MftScanner.isLink(entry.attributes(), entry.reparseTag())) {
 					continue;
 				}
 				Path file = MftScanner.childPath(directory, entry.name());
@@ -387,9 +396,14 @@ public final class WindowsCapabilities {
 			OpenedFile opened = files.open(entry);
 			Path fileName = file.getFileName();
 			String label = fileName == null ? file.toString() : fileName.toString();
-			boolean ordinaryFile =
-					(opened.attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0;
-			Accounting accounting = ordinaryFile && opened.links() == 1
+			// What the scanner charges as a file: not a directory, and not a link.
+			boolean fileOfItsOwn = (opened.attributes() & FILE_ATTRIBUTE_DIRECTORY) == 0
+					&& !MftScanner.isLink(opened.attributes(), opened.reparseTag());
+			// A sparse placeholder can list zero bytes even though its handle reports cached ranges. The scanner
+			// skips the allocation probe in that case, so subtracting those ranges could take bytes from a sibling.
+			boolean mayIncludeCachedRanges = opened.allocationSize() != 0
+					&& MftScanner.hasRecallAttribute(opened.attributes());
+			Accounting accounting = fileOfItsOwn && opened.links() == 1 && !mayIncludeCachedRanges
 					? Accounting.PHYSICAL_EXACT
 					: Accounting.SHARED_OR_APPROXIMATE;
 			return new ListedFile(label, opened.allocationSize(), accounting);
@@ -412,14 +426,9 @@ public final class WindowsCapabilities {
 			// of a name. Asked for "work.", both act on its sibling "work", whatever kind of entry either is.
 			Path absolute;
 			try {
-				absolute = entry.toAbsolutePath().normalize();
-			} catch (RuntimeException | IOError e) {
-				LOG.log(Level.FINE, "classifyForPermanentDelete: no absolute path for " + entry, e);
-				return DeleteClassification.UNKNOWN_BOUNDARY;
-			}
-			if (!win32KeepsEveryName(absolute)) {
-				LOG.fine(() -> "classifyForPermanentDelete: " + entry + " has a name Win32 rewrites -> "
-						+ DeleteClassification.UNKNOWN_BOUNDARY);
+				absolute = pathThatWin32Keeps(entry);
+			} catch (IOException e) {
+				LOG.log(Level.FINE, "classifyForPermanentDelete: cannot verify " + entry, e);
 				return DeleteClassification.UNKNOWN_BOUNDARY;
 			}
 			if (attrs.isSymbolicLink()) {
@@ -436,7 +445,7 @@ public final class WindowsCapabilities {
 			}
 			ReparseDirectory found;
 			try {
-				found = reader.read(entry);
+				found = reader.read(absolute);
 			} catch (RuntimeException | IOError e) {
 				LOG.log(Level.FINE, "classifyForPermanentDelete: could not read the reparse point of " + entry, e);
 				found = null;
@@ -532,6 +541,9 @@ public final class WindowsCapabilities {
 	 * but can reach only the first: it hands short paths to Win32 as they are, and long ones after the same rewriting.
 	 */
 	static boolean win32KeepsEveryName(Path path) {
+		if (path.toString().isEmpty()) {
+			return false;
+		}
 		for (Path name : path) {
 			String text = name.toString();
 			if (text.endsWith(".") || text.endsWith(" ")) {
@@ -549,16 +561,19 @@ public final class WindowsCapabilities {
 	 * 		the JDK, which deletes and lists through Win32, would reach another entry by it
 	 */
 	static Path pathThatWin32Keeps(Path path) throws IOException {
-		Path absolute;
 		try {
-			absolute = path.toAbsolutePath().normalize();
+			// Check the original names before resolving the path. Normalization would erase "." and "..",
+			// including the name before "..". Both are already rejected by the trailing-dot check.
+			if (win32KeepsEveryName(path)) {
+				Path absolute = path.toAbsolutePath();
+				if (absolute == path || win32KeepsEveryName(absolute)) {
+					return absolute;
+				}
+			}
 		} catch (RuntimeException | IOError e) {
 			throw new IOException("No absolute path for " + path, e);
 		}
-		if (!win32KeepsEveryName(absolute)) {
-			throw new IOException(path + " holds a name that ends in a dot or a space, which Win32 would rewrite");
-		}
-		return absolute;
+		throw new IOException("Empty or ambiguous Windows path: " + path);
 	}
 
 	/**
@@ -588,7 +603,7 @@ public final class WindowsCapabilities {
 	 * attributes, which also works where listing is denied, as on the compatibility junctions in a user profile.
 	 */
 	private static ReparseDirectory readReparseDirectory(Path directory) {
-		CCharPointer path = Win32.allocWideString(extendedLengthPath(directory.toAbsolutePath().normalize().toString()));
+		CCharPointer path = Win32.allocWideString(extendedLengthPath(directory.toString()));
 		try {
 			// One allocation for both calls: the reparse data, then the DWORD that receives its length.
 			Pointer buffer = UnmanagedMemory.malloc(REPARSE_DATA_BUFFER_SIZE + 4);
@@ -641,8 +656,9 @@ public final class WindowsCapabilities {
 
 	/**
 	 * Lists {@code directory} the way {@link MftScanner} lists one for its sizes: one call per buffer of entries, each
-	 * with its name, its attributes and both of its sizes. A junction or a symbolic link is followed, as the JDK does
-	 * when it lists a path.
+	 * with its name, its attributes, its reparse tag and both of its sizes. Like the scanner it opens the directory as
+	 * the entry itself and asks for no recall of file data. A provider may still supply missing directory entries.
+	 * A junction or a symbolic link at the end of the path lists as the empty directory it is.
 	 */
 	private static List<MftScanner.ListedEntry> listDirectory(Path directory) throws IOException {
 		CCharPointer path = Win32.allocWideString(extendedLengthPath(directory.toString()));
@@ -705,8 +721,12 @@ public final class WindowsCapabilities {
 					if (queryStandardInfo(handle, buffer) == 0 || queryAttributeTag(handle, tagInfo) == 0) {
 						throw new IOException("Cannot read the sizes of " + entry);
 					}
-					// FILE_STANDARD_INFO: LARGE_INTEGER AllocationSize, LARGE_INTEGER EndOfFile, DWORD NumberOfLinks.
-					return new OpenedFile(tagInfo.readInt(0), buffer.readLong(0), buffer.readLong(8),
+					// FILE_ATTRIBUTE_TAG_INFO: DWORD FileAttributes, DWORD ReparseTag, which is 0 without a reparse
+					// point. FILE_STANDARD_INFO: LARGE_INTEGER AllocationSize, LARGE_INTEGER EndOfFile, DWORD
+					// NumberOfLinks.
+					int attributes = tagInfo.readInt(0);
+					int reparseTag = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ? tagInfo.readInt(4) : 0;
+					return new OpenedFile(attributes, reparseTag, buffer.readLong(0), buffer.readLong(8),
 							buffer.readInt(16));
 				} finally {
 					close(handle);
@@ -723,7 +743,7 @@ public final class WindowsCapabilities {
 
 	private static Win32.HANDLE openForListing(CCharPointer path) {
 		return Win32.Blocking.CreateFileW(path, FILE_LIST_DIRECTORY, FILE_SHARE_ALL, WordFactory.nullPointer(),
-				OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, Win32.nullHandle());
+				OPEN_EXISTING, METADATA_OPEN_FLAGS, Win32.nullHandle());
 	}
 
 	private static int queryDirectory(Win32.HANDLE handle, int informationClass, Pointer buffer) {
@@ -737,7 +757,7 @@ public final class WindowsCapabilities {
 
 	private static Win32.HANDLE openItself(CCharPointer path) {
 		return Win32.Blocking.CreateFileW(path, FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, WordFactory.nullPointer(),
-				OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, Win32.nullHandle());
+				OPEN_EXISTING, METADATA_OPEN_FLAGS, Win32.nullHandle());
 	}
 
 	private static int queryAttributeTag(Win32.HANDLE handle, Pointer buffer) {

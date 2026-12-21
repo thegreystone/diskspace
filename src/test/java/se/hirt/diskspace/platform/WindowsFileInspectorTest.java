@@ -83,8 +83,16 @@ class WindowsFileInspectorTest {
 
 	private static final int FILE_ATTRIBUTE_DIRECTORY = 0x10;
 	private static final int FILE_ATTRIBUTE_ARCHIVE = 0x20;
+	private static final int FILE_ATTRIBUTE_SPARSE_FILE = 0x200;
 	private static final int FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
+	private static final int FILE_ATTRIBUTE_OFFLINE = 0x1000;
+	private static final int FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x40000;
 	private static final int FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x400000;
+	private static final int REPARSE_FILE = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT;
+	/** A file or folder of a cloud provider that is on this volume, and one that is online only. */
+	private static final int TAG_CLOUD_PRESENT = 0x9000601A;
+	private static final int TAG_CLOUD_ONLINE_ONLY = 0x9000401A;
+	private static final int TAG_APP_EXECUTION_ALIAS = 0x8000001B;
 	private static final int REPARSE_DIRECTORY =
 			FILE_ATTRIBUTE_DIRECTORY | WindowsCapabilities.FILE_ATTRIBUTE_REPARSE_POINT;
 	private static final String VOLUME = "\\??\\Volume{01234567-89ab-cdef-0123-456789abcdef}";
@@ -389,6 +397,26 @@ class WindowsFileInspectorTest {
 	}
 
 	@Test
+	void ambiguousInputsAreRefusedBeforeResolvingOrNormalizingThem() throws IOException {
+		FakePortable portable = new FakePortable();
+		WindowsFileInspector inspector = new WindowsFileInspector(NEVER_ASKED, NO_FILES, portable);
+		FakeAttributes directory = new FakeAttributes(true, false, true);
+		for (Path path : List.of(Path.of(""), Path.of("."), Path.of(".."), tempDir.resolve(".").resolve("file"),
+				tempDir.resolve("dir").resolve("..").resolve("file"),
+				tempDir.resolve("dir.").resolve("..").resolve("file"))) {
+			assertEquals(DeleteClassification.UNKNOWN_BOUNDARY, classify(inspector, path, directory), path.toString());
+			for (boolean physical : new boolean[] { false, true }) {
+				assertThrows(IOException.class, () -> inspector.listFiles(path, physical), path.toString());
+				assertThrows(IOException.class, () -> inspector.inspectFile(path, physical), path.toString());
+			}
+		}
+		assertTrue(portable.listedDirectories.isEmpty());
+		assertTrue(portable.inspectedFiles.isEmpty());
+		Path root = tempDir.toAbsolutePath().getRoot();
+		assertEquals(root, WindowsCapabilities.pathThatWin32Keeps(root));
+	}
+
+	@Test
 	void nameThatWin32RewritesIsRefusedEvenIfTheMountTableListsIt() throws IOException {
 		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED);
 		Path entry = tempDir.resolve("work.");
@@ -525,7 +553,11 @@ class WindowsFileInspectorTest {
 		files.listing.add(entry(".", FILE_ATTRIBUTE_DIRECTORY, 0L, 0L));
 		files.listing.add(entry("..", FILE_ATTRIBUTE_DIRECTORY, 0L, 0L));
 		files.listing.add(entry("sub", FILE_ATTRIBUTE_DIRECTORY, 0L, 0L));
-		files.listing.add(entry("link", FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT, 10L, 0L));
+		files.listing.add(entry("link", REPARSE_FILE, IO_REPARSE_TAG_SYMLINK, 10L, 0L));
+		files.listing.add(entry("junction", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+				IO_REPARSE_TAG_MOUNT_POINT, 0L, 0L));
+		files.listing.add(entry("cloud folder", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+				TAG_CLOUD_PRESENT, 0L, 0L));
 		files.listing.add(entry("plain.txt", FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
 		files.listing.add(entry("big.bin", FILE_ATTRIBUTE_ARCHIVE, 1_000_000L, 1_003_520L));
 		files.listing.add(entry("empty.txt", FILE_ATTRIBUTE_ARCHIVE, 0L, 0L));
@@ -533,13 +565,45 @@ class WindowsFileInspectorTest {
 		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
 
 		// The files only, with the allocation and not the length. A listing does not say how many names a file
-		// has, so none of them is exact. Neither the reparse point nor the empty file is opened.
+		// has, so none of them is exact. Neither the link nor the empty file is opened.
 		assertEquals(List.of(
 				new ListedFile("plain.txt", 8L, Accounting.SHARED_OR_APPROXIMATE),
 				new ListedFile("big.bin", 1_003_520L, Accounting.SHARED_OR_APPROXIMATE),
 				new ListedFile("empty.txt", 0L, Accounting.SHARED_OR_APPROXIMATE)), listed);
 		assertEquals(List.of(dir), files.listedDirectories);
 		assertTrue(files.openedEntries.isEmpty());
+	}
+
+	@Test
+	void filesOfACloudProviderAndOtherFilesWithAReparsePointAreListed() throws IOException {
+		FakeFiles files = new FakeFiles();
+		files.listing.add(entry("synced.docx", REPARSE_FILE, TAG_CLOUD_PRESENT, 8_000L, 8_192L));
+		// What this machine's listing reports for a file that its provider has not downloaded.
+		files.listing.add(entry("online-only.mp4",
+				REPARSE_FILE | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+				TAG_CLOUD_ONLINE_ONLY, 5_000_000L,
+				0L));
+		files.listing.add(entry("alias.exe", REPARSE_FILE, TAG_APP_EXECUTION_ALIAS, 0L, 0L));
+		files.listing.add(entry("link-to-a-file", REPARSE_FILE, IO_REPARSE_TAG_SYMLINK, 0L, 0L));
+
+		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
+
+		// What the scanner charges: each file that is not a link, with what it occupies on this volume.
+		assertEquals(List.of(
+				new ListedFile("synced.docx", 8_192L, Accounting.SHARED_OR_APPROXIMATE),
+				new ListedFile("online-only.mp4", 0L, Accounting.SHARED_OR_APPROXIMATE),
+				new ListedFile("alias.exe", 0L, Accounting.SHARED_OR_APPROXIMATE)), listed);
+		// The file that is online only is not opened: that could make its provider fetch it.
+		assertTrue(files.openedEntries.isEmpty());
+	}
+
+	@Test
+	void entryWithoutAReparsePointIsListedWhateverItsTagFieldHolds() throws IOException {
+		FakeFiles files = new FakeFiles();
+		files.listing.add(entry("plain.txt", FILE_ATTRIBUTE_ARCHIVE, IO_REPARSE_TAG_SYMLINK, 5L, 8L));
+
+		assertEquals(List.of(new ListedFile("plain.txt", 8L, Accounting.SHARED_OR_APPROXIMATE)),
+				inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true));
 	}
 
 	@Test
@@ -551,7 +615,8 @@ class WindowsFileInspectorTest {
 		files.listing.add(entry("locked.bin", FILE_ATTRIBUTE_ARCHIVE, 500L, 0L));
 		files.listing.add(entry("online-only.bin",
 				FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 1_000_000L, 0L));
-		files.entries.put(dir.resolve("compressed.dll"), new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 69_632L, 1_048_576L, 1));
+		files.entries.put(dir.resolve("compressed.dll"),
+				new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 0, 69_632L, 1_048_576L, 1));
 
 		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
 
@@ -567,10 +632,10 @@ class WindowsFileInspectorTest {
 	@Test
 	void fileWithSeveralNamesInTheDirectoryCarriesItsBytesOnce() throws IOException {
 		FakeFiles files = new FakeFiles();
-		files.listing.add(new ListedEntry("link-a.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 1_048_576L));
-		files.listing.add(new ListedEntry("other.txt", 8L, FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
-		files.listing.add(new ListedEntry("link-b.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 1_048_576L));
-		files.listing.add(new ListedEntry("link-c.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 1_048_576L));
+		files.listing.add(new ListedEntry("link-a.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 0, 1_048_576L, 1_048_576L));
+		files.listing.add(new ListedEntry("other.txt", 8L, FILE_ATTRIBUTE_ARCHIVE, 0, 5L, 8L));
+		files.listing.add(new ListedEntry("link-b.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 0, 1_048_576L, 1_048_576L));
+		files.listing.add(new ListedEntry("link-c.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 0, 1_048_576L, 1_048_576L));
 
 		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
 
@@ -588,9 +653,9 @@ class WindowsFileInspectorTest {
 	@Test
 	void nameThatIsLeftOutDoesNotCarryTheBytesOfItsFile() throws IOException {
 		FakeFiles files = new FakeFiles();
-		files.listing.add(new ListedEntry("link.", 7L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 1_048_576L));
-		files.listing.add(new ListedEntry("link-b.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 1_048_576L));
-		files.listing.add(new ListedEntry("link-c.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 1_048_576L));
+		files.listing.add(new ListedEntry("link.", 7L, FILE_ATTRIBUTE_ARCHIVE, 0, 1_048_576L, 1_048_576L));
+		files.listing.add(new ListedEntry("link-b.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 0, 1_048_576L, 1_048_576L));
+		files.listing.add(new ListedEntry("link-c.bin", 7L, FILE_ATTRIBUTE_ARCHIVE, 0, 1_048_576L, 1_048_576L));
 
 		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
 
@@ -604,12 +669,12 @@ class WindowsFileInspectorTest {
 	void furtherNameOfAFileListedWithNoAllocationIsNotOpened() throws IOException {
 		Path dir = tempDir.toAbsolutePath().normalize();
 		FakeFiles files = new FakeFiles();
-		files.listing.add(new ListedEntry("compressed-a.dll", 9L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 0L));
-		files.listing.add(new ListedEntry("compressed-b.dll", 9L, FILE_ATTRIBUTE_ARCHIVE, 1_048_576L, 0L));
+		files.listing.add(new ListedEntry("compressed-a.dll", 9L, FILE_ATTRIBUTE_ARCHIVE, 0, 1_048_576L, 0L));
+		files.listing.add(new ListedEntry("compressed-b.dll", 9L, FILE_ATTRIBUTE_ARCHIVE, 0, 1_048_576L, 0L));
 		files.entries.put(dir.resolve("compressed-a.dll"),
-				new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 69_632L, 1_048_576L, 2));
+				new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 0, 69_632L, 1_048_576L, 2));
 		files.entries.put(dir.resolve("compressed-b.dll"),
-				new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 69_632L, 1_048_576L, 2));
+				new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 0, 69_632L, 1_048_576L, 2));
 
 		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
 
@@ -623,10 +688,10 @@ class WindowsFileInspectorTest {
 	void entriesWithoutAFileIdAreNotTakenForNamesOfOneFile() throws IOException {
 		// What a file system without 64-bit file IDs reports.
 		FakeFiles files = new FakeFiles();
-		files.listing.add(new ListedEntry("a.txt", 0L, FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
-		files.listing.add(new ListedEntry("b.txt", 0L, FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
-		files.listing.add(new ListedEntry("c.txt", -1L, FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
-		files.listing.add(new ListedEntry("d.txt", -1L, FILE_ATTRIBUTE_ARCHIVE, 5L, 8L));
+		files.listing.add(new ListedEntry("a.txt", 0L, FILE_ATTRIBUTE_ARCHIVE, 0, 5L, 8L));
+		files.listing.add(new ListedEntry("b.txt", 0L, FILE_ATTRIBUTE_ARCHIVE, 0, 5L, 8L));
+		files.listing.add(new ListedEntry("c.txt", -1L, FILE_ATTRIBUTE_ARCHIVE, 0, 5L, 8L));
+		files.listing.add(new ListedEntry("d.txt", -1L, FILE_ATTRIBUTE_ARCHIVE, 0, 5L, 8L));
 
 		List<ListedFile> listed = inspectorWith(NEVER_ASKED, files).listFiles(tempDir, true);
 
@@ -677,7 +742,7 @@ class WindowsFileInspectorTest {
 	void fileWithASingleNameIsExact() throws IOException {
 		Path file = tempDir.toAbsolutePath().normalize().resolve("report.pdf");
 		FakeFiles files = new FakeFiles();
-		files.entries.put(file, new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 4_096L, 1_234L, 1));
+		files.entries.put(file, new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 0, 4_096L, 1_234L, 1));
 
 		ListedFile inspected = inspectorWith(NEVER_ASKED, files).inspectFile(tempDir.resolve("report.pdf"), true);
 
@@ -686,20 +751,65 @@ class WindowsFileInspectorTest {
 	}
 
 	@Test
-	void fileThatIsNotAnOrdinaryFileWithOneNameIsNotExact() throws IOException {
+	void fileWithAReparsePointThatIsNotALinkIsExact() throws IOException {
 		Path dir = tempDir.toAbsolutePath().normalize();
 		FakeFiles files = new FakeFiles();
-		files.entries.put(dir.resolve("linked.bin"), new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 4_096L, 1_234L, 2));
-		files.entries.put(dir.resolve("alias.exe"),
-				new OpenedFile(FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT, 0L, 0L, 1));
-		files.entries.put(dir.resolve("folder"), new OpenedFile(FILE_ATTRIBUTE_DIRECTORY, 0L, 0L, 1));
+		files.entries.put(dir.resolve("synced.docx"),
+				new OpenedFile(REPARSE_FILE, TAG_CLOUD_PRESENT, 8_192L, 8_000L, 1));
+		files.entries.put(dir.resolve("online-only.mp4"), new OpenedFile(
+				REPARSE_FILE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, TAG_CLOUD_ONLINE_ONLY, 0L, 5_000_000L, 1));
+		files.entries.put(dir.resolve("alias.exe"), new OpenedFile(REPARSE_FILE, TAG_APP_EXECUTION_ALIAS, 0L, 0L, 1));
 		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED, files);
 
-		// Deleting one of several names frees nothing; the scanner does not count reparse points or directories.
+		// The scanner charges each of them what it occupies, and none has another name.
+		assertEquals(new ListedFile("synced.docx", 8_192L, Accounting.PHYSICAL_EXACT),
+				inspector.inspectFile(dir.resolve("synced.docx"), true));
+		assertEquals(new ListedFile("online-only.mp4", 0L, Accounting.PHYSICAL_EXACT),
+				inspector.inspectFile(dir.resolve("online-only.mp4"), true));
+		assertEquals(new ListedFile("alias.exe", 0L, Accounting.PHYSICAL_EXACT),
+				inspector.inspectFile(dir.resolve("alias.exe"), true));
+	}
+
+	@Test
+	void partialCloudAllocationCannotBeSubtractedAsExactEvenWhenTheProviderHidesTheTag() throws IOException {
+		Path file = tempDir.resolve("partial.bin");
+		for (int recall : new int[] { FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+				FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS }) {
+			for (int tag : new int[] { TAG_CLOUD_PRESENT, 0 }) {
+				int attrs = FILE_ATTRIBUTE_SPARSE_FILE | recall | (tag == 0 ? FILE_ATTRIBUTE_ARCHIVE : REPARSE_FILE);
+				FakeFiles files = new FakeFiles();
+				files.listing.add(entry("partial.bin", attrs, tag, 67_108_864L, 0L));
+				files.entries.put(file, new OpenedFile(attrs, tag, 65_536L, 67_108_864L, 1));
+				WindowsFileInspector inspector = inspectorWith(NEVER_ASKED, files);
+
+				assertEquals(List.of(new ListedFile("partial.bin", 0L, Accounting.SHARED_OR_APPROXIMATE)),
+						inspector.listFiles(tempDir, true));
+				assertTrue(files.openedEntries.isEmpty());
+				assertEquals(new ListedFile("partial.bin", 65_536L, Accounting.SHARED_OR_APPROXIMATE),
+						inspector.inspectFile(file, true));
+			}
+		}
+	}
+
+	@Test
+	void fileThatIsNotAFileOfItsOwnWithOneNameIsNotExact() throws IOException {
+		Path dir = tempDir.toAbsolutePath().normalize();
+		FakeFiles files = new FakeFiles();
+		files.entries.put(dir.resolve("linked.bin"), new OpenedFile(FILE_ATTRIBUTE_ARCHIVE, 0, 4_096L, 1_234L, 2));
+		files.entries.put(dir.resolve("link-to-a-file"),
+				new OpenedFile(REPARSE_FILE, IO_REPARSE_TAG_SYMLINK, 0L, 0L, 1));
+		files.entries.put(dir.resolve("synced-twice.docx"),
+				new OpenedFile(REPARSE_FILE, TAG_CLOUD_PRESENT, 8_192L, 8_000L, 2));
+		files.entries.put(dir.resolve("folder"), new OpenedFile(FILE_ATTRIBUTE_DIRECTORY, 0, 0L, 0L, 1));
+		WindowsFileInspector inspector = inspectorWith(NEVER_ASKED, files);
+
+		// Deleting one of several names frees nothing; the scanner does not count links or directories.
 		assertEquals(new ListedFile("linked.bin", 4_096L, Accounting.SHARED_OR_APPROXIMATE),
 				inspector.inspectFile(dir.resolve("linked.bin"), true));
-		assertEquals(new ListedFile("alias.exe", 0L, Accounting.SHARED_OR_APPROXIMATE),
-				inspector.inspectFile(dir.resolve("alias.exe"), true));
+		assertEquals(new ListedFile("link-to-a-file", 0L, Accounting.SHARED_OR_APPROXIMATE),
+				inspector.inspectFile(dir.resolve("link-to-a-file"), true));
+		assertEquals(new ListedFile("synced-twice.docx", 8_192L, Accounting.SHARED_OR_APPROXIMATE),
+				inspector.inspectFile(dir.resolve("synced-twice.docx"), true));
 		assertEquals(new ListedFile("folder", 0L, Accounting.SHARED_OR_APPROXIMATE),
 				inspector.inspectFile(dir.resolve("folder"), true));
 	}
@@ -772,7 +882,12 @@ class WindowsFileInspectorTest {
 
 	/** A listed entry of a file of its own: no other entry has its file ID. */
 	private static ListedEntry entry(String name, int attributes, long endOfFile, long allocationSize) {
-		return new ListedEntry(name, NEXT_FILE_ID.getAndIncrement(), attributes, endOfFile, allocationSize);
+		return entry(name, attributes, 0, endOfFile, allocationSize);
+	}
+
+	/** The same, with the reparse tag its listing reports. */
+	private static ListedEntry entry(String name, int attributes, int reparseTag, long endOfFile, long allocationSize) {
+		return new ListedEntry(name, NEXT_FILE_ID.getAndIncrement(), attributes, reparseTag, endOfFile, allocationSize);
 	}
 
 	/** Stands in for the JDK-based inspector behind the logical mode. */

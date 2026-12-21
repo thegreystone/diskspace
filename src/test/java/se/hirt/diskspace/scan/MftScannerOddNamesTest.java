@@ -198,6 +198,11 @@ class MftScannerOddNamesTest {
 		}
 
 		@Override
+		public void listSubdirectories(long directoryId, MftScanner.SubdirectorySink sink) {
+			throw new AssertionError("no record here has a reparse point");
+		}
+
+		@Override
 		public void close() {
 		}
 	}

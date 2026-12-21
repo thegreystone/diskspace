@@ -61,10 +61,21 @@ class MftRecordParserTest {
 
 	private static final int FILE_ATTRIBUTE_DIRECTORY = 0x10;
 	private static final int FILE_ATTRIBUTE_ARCHIVE = 0x20;
+	private static final int FILE_ATTRIBUTE_SPARSE_FILE = 0x200;
 	private static final int FILE_ATTRIBUTE_REPARSE_POINT = 0x400;
 	private static final int FILE_ATTRIBUTE_OFFLINE = 0x1000;
 	private static final int FILE_ATTRIBUTE_RECALL_ON_OPEN = 0x40000;
 	private static final int FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x400000;
+
+	// Reparse tags as this machine's listings report them.
+	private static final int TAG_JUNCTION = 0xA0000003;
+	private static final int TAG_SYMLINK = 0xA000000C;
+	/** A file or folder of a cloud provider that is on this volume, and one that is online only. */
+	private static final int TAG_CLOUD_PRESENT = 0x9000601A;
+	private static final int TAG_CLOUD_ONLINE_ONLY = 0x9000401A;
+	private static final int TAG_APP_EXECUTION_ALIAS = 0x8000001B;
+	private static final int REPARSE_DIRECTORY = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT;
+	private static final int REPARSE_FILE = FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT;
 
 	/** For listings in which no file may be opened: every entry says what it occupies, or must not be asked. */
 	private static final MftScanner.AllocationProbe NEVER_ASKED = fileId -> {
@@ -140,6 +151,18 @@ class MftRecordParserTest {
 		assertNotNull(record);
 		assertNull(record.name());
 		assertEquals(10L, record.fileId());
+	}
+
+	@Test
+	void usnNameMustStartAndEndOnWholeUtf16CodeUnits() {
+		ByteBuffer buf = buffer(64);
+		putUsnRecord(buf, 0, 10L, 5L, FILE_ATTRIBUTE_ARCHIVE, "XY");
+		buf.putShort(56, (short) 3);
+		assertNull(MftScanner.parseUsnRecord(buf, 0).name(), "a partial character must not shorten XY to X");
+
+		buf.putShort(56, (short) 2);
+		buf.putShort(58, (short) 61);
+		assertNull(MftScanner.parseUsnRecord(buf, 0).name(), "a name cannot start halfway through a character");
 	}
 
 	@Test
@@ -298,23 +321,26 @@ class MftRecordParserTest {
 	}
 
 	@Test
-	void listingIsReadEntryByEntryWithNamesAndBothSizes() {
+	void listingIsReadEntryByEntryWithNamesTagsAndBothSizes() {
 		ByteBuffer buf = buffer(2048);
 		int offset = 0;
 		offset += putDirEntry(buf, offset, false, 80L, FILE_ATTRIBUTE_DIRECTORY, 0L, 0L, ".");
 		offset += putDirEntry(buf, offset, false, 81L, FILE_ATTRIBUTE_DIRECTORY, 0L, 0L, "sub");
-		offset += putDirEntry(buf, offset, false, 82L, FILE_ATTRIBUTE_ARCHIVE, 1_234L, 4_096L, "plain.txt");
-		putDirEntry(buf, offset, true, 83L, FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT, 9L, 0L, "a\uD800b");
+		// Without a reparse point the field of the tag holds the size of the extended attributes.
+		offset += putDirEntry(buf, offset, false, 82L, FILE_ATTRIBUTE_ARCHIVE, TAG_JUNCTION, 1_234L, 4_096L,
+				"plain.txt");
+		offset += putDirEntry(buf, offset, false, 84L, REPARSE_DIRECTORY, TAG_JUNCTION, 0L, 0L, "Junction");
+		putDirEntry(buf, offset, true, 83L, REPARSE_FILE, TAG_CLOUD_PRESENT, 9L, 4_096L, "a\uD800b");
 
 		List<ListedEntry> entries = new ArrayList<>();
 		MftScanner.readDirEntries(buf, entries::add);
 
 		assertEquals(List.of(
-				new ListedEntry(".", 80L, FILE_ATTRIBUTE_DIRECTORY, 0L, 0L),
-				new ListedEntry("sub", 81L, FILE_ATTRIBUTE_DIRECTORY, 0L, 0L),
-				new ListedEntry("plain.txt", 82L, FILE_ATTRIBUTE_ARCHIVE, 1_234L, 4_096L),
-				new ListedEntry("a\uD800b", 83L, FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT, 9L, 0L)),
-				entries);
+				new ListedEntry(".", 80L, FILE_ATTRIBUTE_DIRECTORY, 0, 0L, 0L),
+				new ListedEntry("sub", 81L, FILE_ATTRIBUTE_DIRECTORY, 0, 0L, 0L),
+				new ListedEntry("plain.txt", 82L, FILE_ATTRIBUTE_ARCHIVE, 0, 1_234L, 4_096L),
+				new ListedEntry("Junction", 84L, REPARSE_DIRECTORY, TAG_JUNCTION, 0L, 0L),
+				new ListedEntry("a\uD800b", 83L, REPARSE_FILE, TAG_CLOUD_PRESENT, 9L, 4_096L)), entries);
 	}
 
 	@Test
@@ -331,6 +357,18 @@ class MftRecordParserTest {
 
 			assertEquals(List.of("second.txt"), names, "name length " + nameLength);
 		}
+	}
+
+	@Test
+	void listingNameCannotExtendIntoTheNextHeader() {
+		ByteBuffer buf = buffer(512);
+		int second = putDirEntry(buf, 0, false, 84L, FILE_ATTRIBUTE_ARCHIVE, 1L, 8L, "ABCD");
+		putDirEntry(buf, second, true, 85L, FILE_ATTRIBUTE_ARCHIVE, 2L, 8L, "second.txt");
+		buf.putInt(60, 10); // Eight bytes of name and two bytes of the next entry's NextEntryOffset.
+
+		List<String> names = new ArrayList<>();
+		MftScanner.readDirEntries(buf, entry -> names.add(entry.name()));
+		assertEquals(List.of("second.txt"), names);
 	}
 
 	@Test
@@ -371,22 +409,117 @@ class MftRecordParserTest {
 	}
 
 	@Test
-	void directoryListingLeavesOutSubdirectoriesAndReparsePoints() {
+	void directoryListingLeavesOutSubdirectoriesAndLinks() {
 		ByteBuffer buf = buffer(2048);
 		int offset = 0;
 		offset += putDirEntry(buf, offset, false, 30L, FILE_ATTRIBUTE_DIRECTORY, 0L, 0L, "subfolder");
-		offset += putDirEntry(buf, offset, false, 31L, FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT, 500L, 0L,
-				"link.txt");
+		offset += putDirEntry(buf, offset, false, 33L, REPARSE_DIRECTORY, TAG_CLOUD_PRESENT, 0L, 0L, "cloud folder");
+		offset += putDirEntry(buf, offset, false, 31L, REPARSE_FILE, TAG_SYMLINK, 500L, 0L, "link.txt");
 		putDirEntry(buf, offset, true, 32L, FILE_ATTRIBUTE_ARCHIVE, 9L, 4_096L, "plain.txt");
 		MftRecord plain = file(32L, "plain.txt");
 
 		Map<MftRecord, Long> sizes = new HashMap<>();
-		// All three IDs are asked for; the attributes alone have to rule the first two out. The link has a size and
-		// no allocation, and is not opened either.
-		MftScanner.consumeDirEntries(buf, wantedById(file(30L, "subfolder"), file(31L, "link.txt"), plain), NEVER_ASKED,
-				sizes::put);
+		// All four IDs are asked for; the attributes and the tag have to rule the first three out. The link has a
+		// size and no allocation, and is not opened either.
+		MftScanner.consumeDirEntries(buf,
+				wantedById(file(30L, "subfolder"), file(33L, "cloud folder"), file(31L, "link.txt"), plain),
+				NEVER_ASKED, sizes::put);
 
 		assertEquals(Map.of(plain, 4_096L), sizes);
+	}
+
+	@Test
+	void fileWithAReparsePointThatIsNotALinkIsChargedWhatItOccupies() {
+		ByteBuffer buf = buffer(2048);
+		int offset = 0;
+		offset += putDirEntry(buf, offset, false, 34L, REPARSE_FILE, TAG_CLOUD_PRESENT, 8_000L, 8_192L, "synced.docx");
+		offset += putDirEntry(buf, offset, false, 35L, REPARSE_FILE, TAG_APP_EXECUTION_ALIAS, 0L, 0L, "alias.exe");
+		putDirEntry(buf, offset, true, 36L, REPARSE_FILE, 0x00001234, 300L, 4_096L, "tagged-by-someone-else.bin");
+		MftRecord synced = file(34L, "synced.docx");
+		MftRecord alias = file(35L, "alias.exe");
+		MftRecord other = file(36L, "tagged-by-someone-else.bin");
+
+		Map<MftRecord, Long> sizes = new HashMap<>();
+		MftScanner.consumeDirEntries(buf, wantedById(synced, alias, other), NEVER_ASKED, sizes::put);
+
+		// Each is a file of its own, the empty alias included: it counts as a file with no bytes.
+		assertEquals(Map.of(synced, 8_192L, alias, 0L, other, 4_096L), sizes);
+	}
+
+	@Test
+	void fileThatIsOnlineOnlyCountsAsNothingAndIsNotOpened() {
+		// What this machine's listing reports for a file that its cloud provider has not downloaded.
+		int attributes = REPARSE_FILE | FILE_ATTRIBUTE_SPARSE_FILE | FILE_ATTRIBUTE_OFFLINE
+				| FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+		ByteBuffer buf = buffer(512);
+		putDirEntry(buf, 0, true, 37L, attributes, TAG_CLOUD_ONLINE_ONLY, 5_000_000L, 0L, "online-only.mp4");
+		MftRecord placeholder = file(37L, "online-only.mp4");
+
+		Map<MftRecord, Long> sizes = new HashMap<>();
+		MftScanner.consumeDirEntries(buf, wantedById(placeholder), NEVER_ASKED, sizes::put);
+
+		assertEquals(Map.of(placeholder, 0L), sizes);
+	}
+
+	@Test
+	void entryWithoutAReparsePointIsNeverALink() {
+		// Without a reparse point the field of the tag holds the size of the entry's extended attributes, and
+		// that number can have any bits.
+		ByteBuffer buf = buffer(512);
+		putDirEntry(buf, 0, true, 38L, FILE_ATTRIBUTE_ARCHIVE, TAG_JUNCTION, 10L, 4_096L,
+				"has-extended-attributes.bin");
+		MftRecord file = file(38L, "has-extended-attributes.bin");
+
+		Map<MftRecord, Long> sizes = new HashMap<>();
+		MftScanner.consumeDirEntries(buf, wantedById(file), NEVER_ASKED, sizes::put);
+
+		assertEquals(Map.of(file, 4_096L), sizes);
+		assertFalse(MftScanner.isLink(FILE_ATTRIBUTE_ARCHIVE, TAG_JUNCTION));
+		assertFalse(MftScanner.isLink(FILE_ATTRIBUTE_DIRECTORY, TAG_SYMLINK));
+	}
+
+	@Test
+	void linkIsAnEntryWhoseTagIsANameSurrogate() {
+		// Junction and mounted volume, symbolic link, and two more of the kind: a WSL symbolic link and a link of
+		// the container isolation filter.
+		for (int tag : new int[] { TAG_JUNCTION, TAG_SYMLINK, 0xA000001D, 0xA0000027 }) {
+			assertTrue(MftScanner.isNameSurrogate(tag), Integer.toHexString(tag));
+			assertTrue(MftScanner.isLink(REPARSE_DIRECTORY, tag), Integer.toHexString(tag));
+			assertTrue(MftScanner.isLink(REPARSE_FILE, tag), Integer.toHexString(tag));
+		}
+		// Cloud providers (two of their sixteen tags, and the tag of a sync root), the Windows Overlay Filter, an
+		// app execution alias, deduplication, a tag that is not Microsoft's, and no tag at all.
+		for (int tag : new int[] { TAG_CLOUD_PRESENT, TAG_CLOUD_ONLINE_ONLY, 0x9000301A, 0x80000017,
+				TAG_APP_EXECUTION_ALIAS, 0x80000013, 0x10001234, 0 }) {
+			assertFalse(MftScanner.isNameSurrogate(tag), Integer.toHexString(tag));
+			assertFalse(MftScanner.isLink(REPARSE_DIRECTORY, tag), Integer.toHexString(tag));
+			assertFalse(MftScanner.isLink(REPARSE_FILE, tag), Integer.toHexString(tag));
+		}
+	}
+
+	@Test
+	void subdirectoriesAreReportedWithTheirReparseTags() {
+		ByteBuffer buf = buffer(2048);
+		int offset = 0;
+		offset += putDirEntry(buf, offset, false, 5L, FILE_ATTRIBUTE_DIRECTORY, 0L, 0L, ".");
+		offset += putDirEntry(buf, offset, false, 40L, FILE_ATTRIBUTE_DIRECTORY, 0L, 0L, "plain");
+		offset += putDirEntry(buf, offset, false, 41L, REPARSE_DIRECTORY, TAG_JUNCTION, 0L, 0L, "Junction");
+		offset += putDirEntry(buf, offset, false, 42L, REPARSE_DIRECTORY, TAG_CLOUD_PRESENT, 0L, 0L, "Cloud");
+		offset += putDirEntry(buf, offset, false, 43L, FILE_ATTRIBUTE_ARCHIVE, 7L, 4_096L, "file.txt");
+		offset += putDirEntry(buf, offset, false, 44L, REPARSE_FILE, TAG_SYMLINK, 0L, 0L, "link.txt");
+		// Extended attributes on a directory without a reparse point: not a tag.
+		putDirEntry(buf, offset, true, 45L, FILE_ATTRIBUTE_DIRECTORY, TAG_SYMLINK, 0L, 0L, "with-extended-attributes");
+
+		List<List<Long>> reported = new ArrayList<>();
+		MftScanner.readSubdirectories(buf, (fileId, attributes, reparseTag) -> reported
+				.add(List.of(fileId, (long) attributes, (long) reparseTag)));
+
+		assertEquals(List.of(
+				List.of(5L, (long) FILE_ATTRIBUTE_DIRECTORY, 0L),
+				List.of(40L, (long) FILE_ATTRIBUTE_DIRECTORY, 0L),
+				List.of(41L, (long) REPARSE_DIRECTORY, (long) TAG_JUNCTION),
+				List.of(42L, (long) REPARSE_DIRECTORY, (long) TAG_CLOUD_PRESENT),
+				List.of(45L, (long) FILE_ATTRIBUTE_DIRECTORY, 0L)), reported);
 	}
 
 	@Test
@@ -597,17 +730,162 @@ class MftRecordParserTest {
 	}
 
 	@Test
-	void directoriesWithAReparsePointAndWhatLiesBehindThemStayOutOfTheTree() {
+	void directoryWithAReparsePointWaitsForTheListingOfItsParent() {
 		BuildState state = newState();
-		MftRecord junction = new MftRecord(120L, MftScanner.ROOT_FILE_ID, "Junction", true, true);
-		MftRecord behind = file(121L, 120L, "elsewhere.txt");
+		MftRecord unknown = reparseDirectory(120L, MftScanner.ROOT_FILE_ID, "Junction or cloud folder");
+		MftRecord below = file(121L, 120L, "inside.txt");
+		MftRecord folderBelow = directory(122L, 120L, "inner");
 
-		MftScanner.handleRecord(junction, state);
-		MftScanner.handleRecord(behind, state);
+		MftScanner.handleRecord(unknown, state);
+		MftScanner.handleRecord(below, state);
+		MftScanner.handleRecord(folderBelow, state);
 
+		// The record does not say what kind of reparse point it is, so nothing is in the tree yet.
 		assertTrue(state.root.children().isEmpty());
 		assertNull(state.nodesByFileId.get(120L));
 		assertNull(state.filesByParentId.get(120L));
+		assertEquals(Map.of(MftScanner.ROOT_FILE_ID, List.of(unknown)), state.reparseDirsByParentId);
+		assertEquals(List.of(MftScanner.ROOT_FILE_ID), List.copyOf(state.parentsOfReparseDirs));
+		assertEquals(Map.of(120L, List.of(below, folderBelow)), state.orphansByParentId);
+	}
+
+	@Test
+	void directoryWithAReparsePointThatArrivesBeforeItsParentWaitsUnderItOnceItShowsUp() {
+		BuildState state = newState();
+		MftRecord unknown = reparseDirectory(126L, 125L, "Synced");
+
+		MftScanner.handleRecord(unknown, state);
+		assertTrue(state.reparseDirsByParentId.isEmpty(), "its parent has no node yet");
+		MftScanner.handleRecord(directory(125L, MftScanner.ROOT_FILE_ID, "Users"), state);
+
+		assertEquals(Map.of(125L, List.of(unknown)), state.reparseDirsByParentId);
+		assertEquals(List.of(125L), List.copyOf(state.parentsOfReparseDirs));
+		assertTrue(state.orphansByParentId.isEmpty());
+	}
+
+	@Test
+	void directoryThatIsNotALinkJoinsTheTreeWithWhatLiesBelowIt() {
+		BuildState state = newState();
+		MftRecord inCloud = file(121L, 120L, "synced.docx");
+		MftRecord deeper = file(123L, 122L, "deeper.txt");
+		MftRecord deepest = file(125L, 124L, "deepest.txt");
+		// The folders of a cloud provider all carry a reparse point, however deep they are.
+		MftScanner.handleRecord(reparseDirectory(120L, MftScanner.ROOT_FILE_ID, "Cloud"), state);
+		MftScanner.handleRecord(inCloud, state);
+		MftScanner.handleRecord(directory(122L, 120L, "ordinary"), state);
+		MftScanner.handleRecord(deeper, state);
+		MftScanner.handleRecord(reparseDirectory(124L, 122L, "nested"), state);
+		MftScanner.handleRecord(deepest, state);
+		ListingVolume volume = new ListingVolume();
+		volume.lists(MftScanner.ROOT_FILE_ID, 120L, REPARSE_DIRECTORY, TAG_CLOUD_PRESENT);
+		volume.lists(122L, 124L, REPARSE_DIRECTORY, TAG_CLOUD_PRESENT);
+
+		MftScanner.resolveReparseDirectories(volume, state, () -> false);
+
+		DirectoryNode cloud = state.root.children().get(0);
+		DirectoryNode ordinary = cloud.children().get(0);
+		DirectoryNode nested = ordinary.children().get(0);
+		assertEquals("Cloud", cloud.name());
+		assertEquals(Path.of("root", "Cloud", "ordinary", "nested"), nested.path());
+		assertSame(nested, state.nodesByFileId.get(124L));
+		assertEquals(Map.of(120L, List.of(inCloud), 122L, List.of(deeper), 124L, List.of(deepest)),
+				state.filesByParentId);
+		// The second listing was only known to be needed once the first had brought "ordinary" into the tree.
+		assertEquals(List.of(MftScanner.ROOT_FILE_ID, 122L), volume.listed);
+		assertTrue(state.orphansByParentId.isEmpty());
+		assertTrue(state.reparseDirsByParentId.isEmpty());
+		assertTrue(state.parentsOfReparseDirs.isEmpty());
+		assertEquals(2L, state.reparseDirsKept);
+		assertEquals(0L, state.reparseDirsLeftOut);
+	}
+
+	@Test
+	void linksStayOutOfTheTreeAndTheFolderBesideThemJoinsIt() {
+		BuildState state = newState();
+		MftScanner.handleRecord(reparseDirectory(130L, MftScanner.ROOT_FILE_ID, "Junction"), state);
+		MftScanner.handleRecord(reparseDirectory(131L, MftScanner.ROOT_FILE_ID, "Symbolic link"), state);
+		MftScanner.handleRecord(reparseDirectory(132L, MftScanner.ROOT_FILE_ID, "Cloud"), state);
+		// NTFS keeps nothing below a link. Should a record claim otherwise, it stays out with the link.
+		MftScanner.handleRecord(file(133L, 130L, "elsewhere.txt"), state);
+		ListingVolume volume = new ListingVolume();
+		volume.lists(MftScanner.ROOT_FILE_ID, 130L, REPARSE_DIRECTORY, TAG_JUNCTION);
+		volume.lists(MftScanner.ROOT_FILE_ID, 131L, REPARSE_DIRECTORY, TAG_SYMLINK);
+		volume.lists(MftScanner.ROOT_FILE_ID, 132L, REPARSE_DIRECTORY, TAG_CLOUD_PRESENT);
+
+		MftScanner.resolveReparseDirectories(volume, state, () -> false);
+
+		assertEquals(1, state.root.children().size());
+		assertEquals("Cloud", state.root.children().get(0).name());
+		assertNull(state.nodesByFileId.get(130L));
+		assertNull(state.nodesByFileId.get(131L));
+		assertNull(state.filesByParentId.get(130L));
+		assertEquals(1L, state.reparseDirsKept);
+		assertEquals(2L, state.reparseDirsLeftOut);
+	}
+
+	@Test
+	void directoryThatTheListingDoesNotShowStaysOutOfTheTree() {
+		// Removed since the enumeration, or its parent could not be opened: either way nothing says what it is.
+		BuildState state = newState();
+		MftScanner.handleRecord(reparseDirectory(134L, MftScanner.ROOT_FILE_ID, "gone"), state);
+		ListingVolume volume = new ListingVolume();
+		volume.lists(MftScanner.ROOT_FILE_ID, 999L, REPARSE_DIRECTORY, TAG_CLOUD_PRESENT);
+
+		MftScanner.resolveReparseDirectories(volume, state, () -> false);
+
+		assertTrue(state.root.children().isEmpty());
+		assertEquals(0L, state.reparseDirsKept);
+		assertEquals(1L, state.reparseDirsLeftOut);
+		assertTrue(state.reparseDirsByParentId.isEmpty());
+	}
+
+	@Test
+	void directoryListedWithoutAReparsePointJoinsTheTree() {
+		// The reparse point was removed after the enumeration saw it: what is left is a directory like any other.
+		BuildState state = newState();
+		MftScanner.handleRecord(reparseDirectory(135L, MftScanner.ROOT_FILE_ID, "was a link"), state);
+		ListingVolume volume = new ListingVolume();
+		// The field of the tag is not one here, whatever it holds.
+		volume.lists(MftScanner.ROOT_FILE_ID, 135L, FILE_ATTRIBUTE_DIRECTORY, 0);
+
+		MftScanner.resolveReparseDirectories(volume, state, () -> false);
+
+		assertEquals("was a link", state.root.children().get(0).name());
+		assertEquals(1L, state.reparseDirsKept);
+	}
+
+	@Test
+	void directoryThatIsListedTwiceIsAddedOnce() {
+		BuildState state = newState();
+		MftScanner.handleRecord(reparseDirectory(136L, MftScanner.ROOT_FILE_ID, "Cloud"), state);
+		ListingVolume volume = new ListingVolume();
+		volume.lists(MftScanner.ROOT_FILE_ID, 136L, REPARSE_DIRECTORY, TAG_CLOUD_PRESENT);
+		volume.lists(MftScanner.ROOT_FILE_ID, 136L, REPARSE_DIRECTORY, TAG_CLOUD_PRESENT);
+
+		MftScanner.resolveReparseDirectories(volume, state, () -> false);
+
+		assertEquals(1, state.root.children().size());
+		assertEquals(1L, state.reparseDirsKept);
+		assertEquals(0L, state.reparseDirsLeftOut);
+	}
+
+	@Test
+	void cancelledScanListsNoFurtherDirectory() {
+		BuildState state = newState();
+		MftScanner.handleRecord(directory(137L, MftScanner.ROOT_FILE_ID, "first"), state);
+		MftScanner.handleRecord(directory(138L, MftScanner.ROOT_FILE_ID, "second"), state);
+		MftScanner.handleRecord(reparseDirectory(139L, 137L, "Cloud in first"), state);
+		MftScanner.handleRecord(reparseDirectory(140L, 138L, "Cloud in second"), state);
+		ListingVolume volume = new ListingVolume();
+		volume.lists(137L, 139L, REPARSE_DIRECTORY, TAG_CLOUD_PRESENT);
+		volume.lists(138L, 140L, REPARSE_DIRECTORY, TAG_CLOUD_PRESENT);
+
+		// Cancelled while the first directory is being listed.
+		MftScanner.resolveReparseDirectories(volume, state, () -> !volume.listed.isEmpty());
+
+		assertEquals(List.of(137L), volume.listed);
+		assertEquals(Map.of(138L, List.of(reparseDirectory(140L, 138L, "Cloud in second"))),
+				state.reparseDirsByParentId);
 	}
 
 	@Test
@@ -625,7 +903,8 @@ class MftRecordParserTest {
 
 	// ── Builders ───────────────────────────────────────────────────────────
 
-	private static ByteBuffer buffer(int size) {
+	/** A zeroed little-endian buffer, as the scanner's views of native memory are. Also used by the reparse tests. */
+	static ByteBuffer buffer(int size) {
 		return ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);
 	}
 
@@ -648,9 +927,22 @@ class MftRecordParserTest {
 		return length;
 	}
 
-	/** Writes a FILE_ID_BOTH_DIR_INFO at {@code offset} and returns its length, rounded up to 8 bytes. */
+	/** Writes a FILE_ID_BOTH_DIR_INFO without extended attributes or a reparse tag. */
 	private static int putDirEntry(
 			ByteBuffer buf, int offset, boolean last, long fileId, int attributes, long endOfFile,
+			long allocationSize, String name) {
+		return putDirEntry(buf, offset, last, fileId, attributes, 0, endOfFile, allocationSize, name);
+	}
+
+	/**
+	 * Writes a FILE_ID_BOTH_DIR_INFO at {@code offset} and returns its length, rounded up to 8 bytes.
+	 *
+	 * @param eaSize
+	 * 		the EaSize field: the reparse tag of an entry with a reparse point, the size of its extended attributes
+	 * 		otherwise
+	 */
+	static int putDirEntry(
+			ByteBuffer buf, int offset, boolean last, long fileId, int attributes, int eaSize, long endOfFile,
 			long allocationSize, String name) {
 		byte[] nameBytes = utf16(name);
 		int length = (104 + nameBytes.length + 7) & ~7;
@@ -659,6 +951,7 @@ class MftRecordParserTest {
 		buf.putLong(offset + 48, allocationSize);           // AllocationSize
 		buf.putInt(offset + 56, attributes);                // FileAttributes
 		buf.putInt(offset + 60, nameBytes.length);          // FileNameLength
+		buf.putInt(offset + 64, eaSize);                    // EaSize
 		buf.putLong(offset + 96, fileId);                   // FileId
 		buf.put(offset + 104, nameBytes);
 		return length;
@@ -689,6 +982,59 @@ class MftRecordParserTest {
 
 	private static MftRecord directory(long fileId, long parentId, String name) {
 		return new MftRecord(fileId, parentId, name, true, false);
+	}
+
+	private static MftRecord reparseDirectory(long fileId, long parentId, String name) {
+		return new MftRecord(fileId, parentId, name, true, true);
+	}
+
+	/** A volume of which only the subdirectory listings are scripted: what {@code resolveReparseDirectories} asks. */
+	private static final class ListingVolume implements MftScanner.MftVolume {
+		private final Map<Long, List<long[]>> listings = new HashMap<>();
+		final List<Long> listed = new ArrayList<>();
+
+		/** Makes the listing of {@code directoryId} show one more subdirectory. */
+		void lists(long directoryId, long fileId, int attributes, int reparseTag) {
+			listings.computeIfAbsent(directoryId, k -> new ArrayList<>())
+					.add(new long[] { fileId, attributes, reparseTag });
+		}
+
+		@Override
+		public void listSubdirectories(long directoryId, MftScanner.SubdirectorySink sink) {
+			listed.add(directoryId);
+			for (long[] entry : listings.getOrDefault(directoryId, List.of()))
+				sink.subdirectory(entry[0], (int) entry[1], (int) entry[2]);
+		}
+
+		@Override
+		public long totalMftRecords() {
+			throw new AssertionError("not asked for here");
+		}
+
+		@Override
+		public long usedBytes() {
+			throw new AssertionError("not asked for here");
+		}
+
+		@Override
+		public boolean readChunk(MftScanner.RecordSink sink) {
+			throw new AssertionError("not asked for here");
+		}
+
+		@Override
+		public long nextFileReference() {
+			throw new AssertionError("not asked for here");
+		}
+
+		@Override
+		public void lookupDirectorySizes(long directoryId, Map<Long, MftRecord> wantedById, MftScanner.SizeSink sink) {
+			throw new AssertionError("not asked for here");
+		}
+
+		@Override
+		public void close() {
+			throw new AssertionError("not asked for here");
+		}
 	}
 
 	private static Map<Long, MftRecord> wantedById(MftRecord... records) {

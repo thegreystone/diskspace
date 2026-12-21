@@ -47,7 +47,9 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -75,6 +77,14 @@ import java.util.logging.Logger;
  * and asked directly; see {@link #listingHidesAllocation}. Not counted: alternate data streams, and the difference
  * for a file whose directory entry is out of date because it is being written, or was last written through another
  * of its hard links.
+ * <p>An entry with a reparse point is part of the tree unless the reparse point makes it a name for something else: a
+ * junction, a symbolic link, a mounted volume ({@link #isNameSurrogate}). So the folders and files of a cloud sync
+ * provider are counted, with what they occupy on this volume, which is nothing for a file that is online only. The
+ * enumeration says that an entry has a reparse point but not which one; the tag is in the listing of the directory
+ * the entry is in. A directory with a reparse point therefore waits until the enumeration is over
+ * ({@link #resolveReparseDirectories}), and a file with one is decided when its directory is listed for sizes. Every
+ * directory is opened as the entry itself. The scan reads no file data and skips allocation probes for entries
+ * listed with offline or recall attributes. Listing a partially populated folder can still fetch directory metadata.
  * <p>Why USN over {@code FSCTL_QUERY_FILE_LAYOUT}: the latter returned
  * {@code ERROR_INVALID_FUNCTION} on the target NTFS volumes under all three published IOCTL variants (228/NEITHER,
  * 228/BUFFERED, 219/BUFFERED) despite the diagnostic {@code FSCTL_GET_NTFS_VOLUME_DATA} working on the same handle. USN
@@ -162,6 +172,10 @@ public final class MftScanner implements Scanner {
 	private static final int FILE_READ_ATTRIBUTES = 0x00000080;
 	/** Opens a reparse point itself instead of what it leads to. */
 	private static final int FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+	/** Asks remote storage to leave file data where it is. */
+	private static final int FILE_FLAG_OPEN_NO_RECALL = 0x00100000;
+	private static final int METADATA_OPEN_FLAGS =
+			FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OPEN_NO_RECALL;
 
 	/**
 	 * Output buffer size for each {@code FSCTL_ENUM_USN_DATA} call. 4 MB amortises the per-ioctl round-trip cost across
@@ -186,6 +200,10 @@ public final class MftScanner implements Scanner {
 	private static final int USN_RECORD_V2_HEADER_SIZE = 60;
 	/** Size of a FILE_ID_BOTH_DIR_INFO up to its file name; see {@link #consumeDirEntries}. */
 	private static final int DIR_INFO_FIXED_SIZE = 104;
+	/** Offset of {@code EaSize} in a {@code FILE_ID_BOTH_DIR_INFO}: the reparse tag of an entry that has one. */
+	private static final int DIR_INFO_REPARSE_TAG = 64;
+	/** The name-surrogate bit of a reparse tag. */
+	private static final int REPARSE_TAG_NAME_SURROGATE = 0x20000000;
 
 	/**
 	 * Pre-allocated unmanaged scratch for a single size-lookup task: a 24-byte FILE_ID_DESCRIPTOR plus a 64 KB
@@ -195,6 +213,8 @@ public final class MftScanner implements Scanner {
 	 * how many directories the volume contains.
 	 */
 	private static final class ScratchSet implements AutoCloseable {
+		/** Asks a file of a directory listed into {@link #dirView}; set once, by the volume that owns this set. */
+		AllocationProbe probe;
 		/** A FILE_ID_DESCRIPTOR, for opening a directory or a file by its ID. */
 		final Pointer descriptor;
 		/** A FILE_STANDARD_INFO. Part of the same allocation as {@link #descriptor}. */
@@ -846,8 +866,12 @@ public final class MftScanner implements Scanner {
 			usedBytesForArc = volume.usedBytes();
 			phase = Phase.ENUMERATING;
 			enumerate(volume, state, listener);
+			// Does nothing for a scan that was cancelled during the enumeration.
+			resolveReparseDirectories(volume, state, this::isCancelled);
 			if (isCancelled())
 				return;
+			LOG.fine(() -> "enumerateMft: directories with a reparse point: " + state.reparseDirsKept + " kept, "
+					+ state.reparseDirsLeftOut + " left out");
 
 			// Enumeration complete, switch to size lookup. The hub now falls back to the default bytes-driven
 			// arc and text, the same look as ParallelDirectoryScanner.
@@ -1057,6 +1081,18 @@ public final class MftScanner implements Scanner {
 		 * thread mutates this; no concurrent access.
 		 */
 		final Map<Long, List<MftRecord>> orphansByParentId = new HashMap<>();
+		/**
+		 * Directories with a reparse point, grouped by the file ID of the directory they are in, which has a node.
+		 * The enumeration cannot tell a link from a folder with files of its own, so they wait here for
+		 * {@link MftScanner#resolveReparseDirectories}. Only the coordinator thread touches this and the three fields
+		 * below.
+		 */
+		final Map<Long, List<MftRecord>> reparseDirsByParentId = new HashMap<>();
+		/** The keys of {@link #reparseDirsByParentId}, in the order they were first used. */
+		final Deque<Long> parentsOfReparseDirs = new ArrayDeque<>();
+		/** What became of the directories with a reparse point; for the log. */
+		long reparseDirsKept;
+		long reparseDirsLeftOut;
 		/** Running counters for UI progress. {@link LongAdder} because size workers update them. */
 		final LongAdder runningFiles = new LongAdder();
 		final LongAdder runningBytes = new LongAdder();
@@ -1072,13 +1108,6 @@ public final class MftScanner implements Scanner {
 	static void handleRecord(MftRecord rec, BuildState state) {
 		if (rec.name() == null || rec.name().isEmpty())
 			return;
-		// A directory with a reparse point is a junction, a symbolic link or a placeholder: left out, with what lies
-		// below it, to avoid counting the same files under several paths. A file with one is kept and left to the
-		// size lookup, which leaves out every file that its directory lists as a reparse point. What remains are
-		// the files whose reparse point Windows keeps to itself: those compressed by the Windows Overlay Filter
-		// carry one in this enumeration and nowhere else.
-		if (rec.isReparse() && rec.isDirectory())
-			return;
 		if (rec.fileId() == ROOT_FILE_ID)
 			return; // root pre-registered
 
@@ -1088,16 +1117,87 @@ public final class MftScanner implements Scanner {
 			state.orphansByParentId.computeIfAbsent(rec.parentId(), k -> new ArrayList<>()).add(rec);
 			return;
 		}
-		if (rec.isDirectory()) {
-			DirectoryNode node = parent.addChild(rec.name(), childPath(parent.path(), rec.name()));
-			state.nodesByFileId.put(rec.fileId(), node);
-			drainOrphans(rec.fileId(), state);
-			node.markDone(); // tree-structurally complete; size aggregation continues via addFile walks
+		if (rec.isDirectory() && rec.isReparse()) {
+			// A junction, a symbolic link, or a folder of a cloud provider: the record does not say which. It waits
+			// for the listing of the directory it is in; see resolveReparseDirectories. Until then it has no node,
+			// so what the enumeration finds below it waits as well.
+			List<MftRecord> waiting = state.reparseDirsByParentId.get(rec.parentId());
+			if (waiting == null) {
+				waiting = new ArrayList<>();
+				state.reparseDirsByParentId.put(rec.parentId(), waiting);
+				state.parentsOfReparseDirs.add(rec.parentId());
+			}
+			waiting.add(rec);
+		} else if (rec.isDirectory()) {
+			addDirectory(rec, parent, state);
 		} else {
 			// Group files by parent — we'll dispatch one bulk-size-lookup task per directory
-			// once enumeration is done, which is dramatically cheaper than 3 syscalls per file.
+			// once enumeration is done, which is dramatically cheaper than 3 syscalls per file. A file with a
+			// reparse point is kept like any other: the listing of its directory tells what it is.
 			state.filesByParentId.computeIfAbsent(rec.parentId(), k -> new ArrayList<>()).add(rec);
 		}
+	}
+
+	/** Gives the directory {@code rec} its node under {@code parent} and links in what waited for it. */
+	private static void addDirectory(MftRecord rec, DirectoryNode parent, BuildState state) {
+		DirectoryNode node = parent.addChild(rec.name(), childPath(parent.path(), rec.name()));
+		state.nodesByFileId.put(rec.fileId(), node);
+		drainOrphans(rec.fileId(), state);
+		node.markDone(); // tree-structurally complete; size aggregation continues via addFile walks
+	}
+
+	/**
+	 * Between the phases: decides which of the directories with a reparse point belong in the tree. The directory
+	 * that holds them is listed, which tells the reparse tag of each. One that is a link ({@link #isLink}) is left
+	 * out, and so is one that the listing does not show as a directory, or not at all. Any other gets its node, and
+	 * what the enumeration found below it is linked in. That can bring further directories with a reparse point, as
+	 * the folders of a cloud provider are nested like any others, so this carries on until none is waiting.
+	 * <p>
+	 * A link is an empty directory in the MFT: what it leads to has records of its own, under its real parent. So
+	 * leaving a link out loses no file.
+	 */
+	static void resolveReparseDirectories(MftVolume volume, BuildState state, BooleanSupplier cancelled) {
+		Long parentId;
+		while (!cancelled.getAsBoolean() && (parentId = state.parentsOfReparseDirs.poll()) != null) {
+			List<MftRecord> waiting = state.reparseDirsByParentId.remove(parentId);
+			DirectoryNode parent = state.nodesByFileId.get(parentId);
+			if (waiting == null || parent == null)
+				continue;
+			Map<Long, MftRecord> waitingById = new HashMap<>(waiting.size() * 2);
+			for (MftRecord rec : waiting)
+				waitingById.put(rec.fileId(), rec);
+			List<MftRecord> kept = new ArrayList<>();
+			volume.listSubdirectories(parentId, (fileId, attributes, reparseTag) -> {
+				// Taken out of the map, so that a directory listed twice is not added twice.
+				MftRecord rec = waitingById.remove(fileId);
+				if (rec != null && !isLink(attributes, reparseTag))
+					kept.add(rec);
+			});
+			state.reparseDirsKept += kept.size();
+			state.reparseDirsLeftOut += waiting.size() - kept.size();
+			// Only now that the listing is over: a new node links in what waited for it, which changes the map and
+			// the queue this loop works through.
+			for (MftRecord rec : kept)
+				addDirectory(rec, parent, state);
+		}
+	}
+
+	/**
+	 * Whether a reparse tag makes its entry a name for something else: a junction, a symbolic link, a mounted volume.
+	 * That is the name-surrogate bit of the tag. The tags of cloud sync providers, of the Windows Overlay Filter and of
+	 * app execution aliases do not have it: such an entry is the file or folder itself.
+	 */
+	public static boolean isNameSurrogate(int reparseTag) {
+		return (reparseTag & REPARSE_TAG_NAME_SURROGATE) != 0;
+	}
+
+	/**
+	 * Whether an entry that a directory lists with these attributes and this reparse tag is a link: it has a reparse
+	 * point, and the tag is a name surrogate. A link is left out of a scan. It occupies nothing of its own, and what
+	 * it leads to is counted where it is.
+	 */
+	public static boolean isLink(int attributes, int reparseTag) {
+		return (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 && isNameSurrogate(reparseTag);
 	}
 
 	/**
@@ -1175,12 +1275,19 @@ public final class MftScanner implements Scanner {
 		/**
 		 * Lists directory {@code directoryId} and reports the size on disk of each file whose file ID is a key of
 		 * {@code wantedById}, once per file. A directory that cannot be opened reports nothing, and neither does an
-		 * entry that the directory lists as a subdirectory or as a reparse point.
+		 * entry that the directory lists as a subdirectory or as a link ({@link MftScanner#isLink}).
 		 * <p>
 		 * The map is used up: an implementation may remove what it has reported, so pass one that is not needed
 		 * afterwards.
 		 */
 		void lookupDirectorySizes(long directoryId, Map<Long, MftRecord> wantedById, SizeSink sink);
+
+		/**
+		 * Lists directory {@code directoryId} and reports each entry that it lists as a directory, {@code .} and
+		 * {@code ..} included. A directory that cannot be opened reports nothing. Called by the coordinator thread,
+		 * between the enumeration and the size lookups.
+		 */
+		void listSubdirectories(long directoryId, SubdirectorySink sink);
 
 		void close();
 	}
@@ -1202,6 +1309,17 @@ public final class MftScanner implements Scanner {
 		 * 		the bytes {@code file} occupies on the volume
 		 */
 		void fileSize(MftRecord file, long size);
+	}
+
+	@FunctionalInterface
+	interface SubdirectorySink {
+		/**
+		 * @param attributes
+		 * 		the {@code FILE_ATTRIBUTE_*} bits the listing gives the subdirectory
+		 * @param reparseTag
+		 * 		its reparse tag, or 0 if the listing shows no reparse point on it
+		 */
+		void subdirectory(long fileId, int attributes, int reparseTag);
 	}
 
 	/** Asks an opened file what its directory's listing does not say; see {@link #listingHidesAllocation}. */
@@ -1277,8 +1395,11 @@ public final class MftScanner implements Scanner {
 			this.handle = handle;
 			this.cancelled = cancelled;
 			try {
-				for (int i = 0; i < SIZE_WORKER_THREADS; i++)
-					allScratch.add(new ScratchSet());
+				for (int i = 0; i < SIZE_WORKER_THREADS; i++) {
+					ScratchSet scratch = new ScratchSet();
+					allScratch.add(scratch);
+					scratch.probe = fileId -> allocatedBytes(fileId, scratch);
+				}
 				scratchPool = new ArrayBlockingQueue<>(SIZE_WORKER_THREADS, false, allScratch);
 				enumIn = UnmanagedMemory.malloc(MFT_ENUM_DATA_SIZE);
 				enumOut = UnmanagedMemory.malloc(OUTPUT_BUFFER_SIZE);
@@ -1403,13 +1524,30 @@ public final class MftScanner implements Scanner {
 		}
 
 		/**
-		 * Opens directory {@code directoryId} by file ID, with the volume handle as the hint for which volume, and
-		 * lists it via {@code FileIdBothDirectoryInfo}, which returns the file ID and the sizes of every child in one
-		 * syscall per buffer. A file that the listing shows with no allocation although it has a size is opened by
-		 * its ID and asked. Does no allocation of its own: the buffers come from the scratch pool.
+		 * Lists the directory via {@code FileIdBothDirectoryInfo}, which returns the file ID and the sizes of every
+		 * child in one syscall per buffer. A file that the listing shows with no allocation although it has a size is
+		 * opened by its ID and asked.
 		 */
 		@Override
 		public void lookupDirectorySizes(long directoryId, Map<Long, MftRecord> wantedById, SizeSink sink) {
+			listDirectory(directoryId, scratch -> consumeDirEntries(scratch.dirView, wantedById, scratch.probe, sink));
+		}
+
+		@Override
+		public void listSubdirectories(long directoryId, SubdirectorySink sink) {
+			listDirectory(directoryId, scratch -> readSubdirectories(scratch.dirView, sink));
+		}
+
+		/**
+		 * Opens directory {@code directoryId} by file ID, with the volume handle as the hint for which volume, and
+		 * passes each buffer of its listing to {@code filledBuffer}, in the borrowed set's {@code dirView}. The
+		 * buffers come from the scratch pool.
+		 * <p>
+		 * The directory is opened as the entry itself ({@code FILE_FLAG_OPEN_REPARSE_POINT}). For a directory without
+		 * a reparse point that changes nothing. A link lists as the empty directory it is. For a cloud folder we
+		 * request no recall of file data, though its provider may still supply missing directory entries.
+		 */
+		private void listDirectory(long directoryId, Consumer<ScratchSet> filledBuffer) {
 			ScratchSet scratch;
 			try {
 				scratch = scratchPool.take();
@@ -1430,11 +1568,10 @@ public final class MftScanner implements Scanner {
 				// FILE_LIST_DIRECTORY is required for GetFileInformationByHandleEx to enumerate
 				// the directory's children — opening with 0 access succeeds but the subsequent
 				// directory-info query silently returns false.
-				HANDLE dirHandle = openById(handle, desc, FILE_LIST_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS);
+				HANDLE dirHandle = openById(handle, desc, FILE_LIST_DIRECTORY, METADATA_OPEN_FLAGS);
 				if (dirHandle.isNull() || dirHandle.equal(Win32.invalidHandleValue()))
 					return;
-				// The descriptor is free again once the directory is open, so the probe can use it for files.
-				AllocationProbe probe = fileId -> allocatedBytes(fileId, scratch);
+				// The descriptor is free again once the directory is open, so the set's probe can use it for files.
 				try {
 					boolean restart = true;
 					// Polled between buffers so that a cancelled scan lets go of a large directory after the call in
@@ -1445,7 +1582,7 @@ public final class MftScanner implements Scanner {
 						restart = false;
 						if (ok == 0)
 							break; // ERROR_NO_MORE_FILES is the normal exit
-						consumeDirEntries(scratch.dirView, wantedById, probe, sink);
+						filledBuffer.accept(scratch);
 					}
 				} finally {
 					closeHandle(dirHandle);
@@ -1466,8 +1603,7 @@ public final class MftScanner implements Scanner {
 			desc.writeInt(0, 24);
 			desc.writeInt(4, FILE_ID_TYPE);
 			desc.writeLong(8, fileId);
-			HANDLE file = openById(handle, desc, FILE_READ_ATTRIBUTES,
-					FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+			HANDLE file = openById(handle, desc, FILE_READ_ATTRIBUTES, METADATA_OPEN_FLAGS);
 			if (file.isNull() || file.equal(Win32.invalidHandleValue())) {
 				allocationProbeFailures.increment();
 				return -1L;
@@ -1606,7 +1742,8 @@ public final class MftScanner implements Scanner {
 		int nameOffset = out.getShort(offset + 58) & 0xFFFF;
 
 		String name = null;
-		if (nameLenBytes > 0 && nameOffset >= USN_RECORD_V2_HEADER_SIZE && nameOffset + nameLenBytes <= recordLength)
+		if (nameLenBytes > 0 && (nameLenBytes & 1) == 0 && (nameOffset & 1) == 0
+				&& nameOffset >= USN_RECORD_V2_HEADER_SIZE && nameOffset + nameLenBytes <= recordLength)
 			name = utf16(out, offset + nameOffset, nameLenBytes);
 
 		boolean isDirectory = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -1619,6 +1756,10 @@ public final class MftScanner implements Scanner {
 	 * is in {@code wantedById} reports the bytes it occupies on the volume to {@code sink} and takes the FileId out of
 	 * the map. That is the entry's AllocationSize, unless {@link #listingHidesAllocation} says the listing cannot be
 	 * taken at its word: then {@code probe} is asked, and a file it cannot answer for counts as 0 bytes.
+	 * <p>
+	 * A file with a reparse point counts like any other, unless it is a link ({@link #isLink}). So a file of a cloud
+	 * provider is charged what the listing says it occupies here: its allocation if it is on this volume, and 0 if
+	 * it is online only, in which case it is not opened.
 	 * <p>
 	 * A file with several hard links in the directory is listed once per link, with the same FileId each time; it is
 	 * reported for the first, also when the others arrive in a later buffer of the same listing.
@@ -1634,7 +1775,7 @@ public final class MftScanner implements Scanner {
 	 *     +48  LARGE_INTEGER AllocationSize     ← what we want
 	 *     +56  DWORD FileAttributes
 	 *     +60  DWORD FileNameLength
-	 *     +64  DWORD EaSize
+	 *     +64  DWORD EaSize                     ← the reparse tag, for an entry with a reparse point
 	 *     +68  CCHAR ShortNameLength (1 byte) + 1-byte pad
 	 *     +70  WCHAR ShortName[12]              (24 bytes, ends at +93)
 	 *     +94  (2 bytes pad to 8-byte align FileId)
@@ -1646,8 +1787,9 @@ public final class MftScanner implements Scanner {
 			ByteBuffer buf, Map<Long, MftRecord> wantedById, AllocationProbe probe, SizeSink sink) {
 		walkDirEntries(buf, offset -> {
 			int attrs = buf.getInt(offset + 56);
-			// Skip subdirectories and reparse points — we only want files here.
-			if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0)
+			// Subdirectories have a listing of their own. A link occupies nothing, and the file it leads to is
+			// counted where it is.
+			if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 || isLink(attrs, buf.getInt(offset + DIR_INFO_REPARSE_TAG)))
 				return;
 			long fileId = buf.getLong(offset + 96);
 			MftRecord rec = wantedById.remove(fileId);
@@ -1661,6 +1803,23 @@ public final class MftScanner implements Scanner {
 	}
 
 	/**
+	 * Passes every entry of the {@code FILE_ID_BOTH_DIR_INFO} sequence in {@code buf} that is listed as a directory to
+	 * {@code sink}: its file ID, its attributes, and its reparse tag if it is listed with a reparse point.
+	 */
+	static void readSubdirectories(ByteBuffer buf, SubdirectorySink sink) {
+		walkDirEntries(buf, offset -> {
+			int attrs = buf.getInt(offset + 56);
+			if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
+				sink.subdirectory(buf.getLong(offset + 96), attrs, reparseTagAt(buf, offset, attrs));
+		});
+	}
+
+	/** The reparse tag of the entry at {@code offset}: the field holds one only for an entry with a reparse point. */
+	private static int reparseTagAt(ByteBuffer buf, int offset, int attrs) {
+		return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ? buf.getInt(offset + DIR_INFO_REPARSE_TAG) : 0;
+	}
+
+	/**
 	 * One entry of a directory listing, name included; see {@link #readDirEntries}.
 	 *
 	 * @param fileId
@@ -1668,27 +1827,36 @@ public final class MftScanner implements Scanner {
 	 * 		file system has no such ID
 	 * @param attributes
 	 * 		its {@code FILE_ATTRIBUTE_*} bits
+	 * @param reparseTag
+	 * 		its reparse tag, or 0 if it is listed without a reparse point; see {@link #isLink}
 	 * @param endOfFile
 	 * 		its length
 	 * @param allocationSize
 	 * 		what the listing says it occupies on the volume; see {@link #listingHidesAllocation}
 	 */
-	public record ListedEntry(String name, long fileId, int attributes, long endOfFile, long allocationSize) {
+	public record ListedEntry(
+			String name, long fileId, int attributes, int reparseTag, long endOfFile, long allocationSize) {
 	}
 
 	/**
 	 * Passes every entry of the {@code FILE_ID_BOTH_DIR_INFO} sequence in {@code buf} to {@code sink}, whatever it is,
-	 * {@code .} and {@code ..} included. An entry whose name does not lie inside the buffer is left out. For the file
+	 * {@code .} and {@code ..} included. An entry whose name does not fit in its record is left out. For the file
 	 * inspector, which lists a directory for the UI; the scanner itself uses {@link #consumeDirEntries}, which builds
 	 * no names.
 	 */
 	public static void readDirEntries(ByteBuffer buf, Consumer<ListedEntry> sink) {
 		walkDirEntries(buf, offset -> {
+			// Only the final entry can use all the space left in the buffer for its name.
+			int next = buf.getInt(offset);
+			int remaining = buf.limit() - offset;
+			int recordBytes = next == 0 ? remaining : next;
 			int nameBytes = buf.getInt(offset + 60);
-			if (nameBytes < 0 || (nameBytes & 1) != 0 || nameBytes > buf.limit() - offset - DIR_INFO_FIXED_SIZE)
+			if (recordBytes < DIR_INFO_FIXED_SIZE || recordBytes > remaining
+					|| nameBytes < 0 || (nameBytes & 1) != 0 || nameBytes > recordBytes - DIR_INFO_FIXED_SIZE)
 				return;
+			int attrs = buf.getInt(offset + 56);
 			sink.accept(new ListedEntry(utf16(buf, offset + DIR_INFO_FIXED_SIZE, nameBytes), buf.getLong(offset + 96),
-					buf.getInt(offset + 56), buf.getLong(offset + 40), buf.getLong(offset + 48)));
+					attrs, reparseTagAt(buf, offset, attrs), buf.getLong(offset + 40), buf.getLong(offset + 48)));
 		});
 	}
 
@@ -1731,17 +1899,22 @@ public final class MftScanner implements Scanner {
 		return new String(chars);
 	}
 
+	/** Whether a listing or a handle indicates that some or all of the file data may be remote. */
+	public static boolean hasRecallAttribute(int attributes) {
+		return (attributes & FILE_ATTRIBUTES_RECALL) != 0;
+	}
+
 	/**
 	 * Whether a directory entry that says a file occupies nothing may be wrong about it, so that the file has to be
 	 * opened and asked: it has a size, and none of the {@link #FILE_ATTRIBUTES_RECALL} attributes.
 	 * <p>
 	 * A listing reports the allocation of a file's unnamed data stream as the directory entry recorded it. That is 0
 	 * for a file compressed by the Windows Overlay Filter, whose data sits in another stream, and it was 0 for every
-	 * sparse file measured, whatever it held. A file with one of the recall attributes is not opened: its data is
-	 * elsewhere, which makes 0 the likely truth, and opening it can make its provider fetch it.
+	 * sparse file measured, whatever it held. A file with a recall attribute is not probed. Its listing may omit
+	 * locally cached ranges, but opening it could trigger a fetch.
 	 */
 	public static boolean listingHidesAllocation(int attributes, long endOfFile, long allocationSize) {
-		return allocationSize == 0L && endOfFile > 0L && (attributes & FILE_ATTRIBUTES_RECALL) == 0;
+		return allocationSize == 0L && endOfFile > 0L && !hasRecallAttribute(attributes);
 	}
 
 	// ── Helpers ──────────────────────────────────────────────────────────

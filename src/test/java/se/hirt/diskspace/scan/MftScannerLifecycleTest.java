@@ -567,6 +567,12 @@ class MftScannerLifecycleTest extends AbstractScannerLifecycleContractTest<MftSc
 		}
 
 		@Override
+		public void listSubdirectories(long directoryId, MftScanner.SubdirectorySink sink) {
+			// No record of this volume has a reparse point, so no directory waits for a listing.
+			throw new AssertionError("listed the subdirectories of " + pathsById.get(directoryId));
+		}
+
+		@Override
 		public void close() {
 			// What was going on at the first close is what counts; a second close must not paper over it.
 			if (closeCount.getAndIncrement() == 0) {
