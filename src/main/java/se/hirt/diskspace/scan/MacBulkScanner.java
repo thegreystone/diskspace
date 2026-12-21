@@ -50,6 +50,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
@@ -228,7 +229,11 @@ public final class MacBulkScanner implements Scanner {
 				return;
 			}
 			if (denied > 0) {
-				listener.onPermissionsDenied(denied);
+				try {
+					listener.onPermissionsDenied(denied);
+				} catch (RuntimeException e) {
+					LOG.log(Level.WARNING, "onPermissionsDenied listener threw", e);
+				}
 			}
 			if (stopped) {
 				ScanTiming.log(LOG, rootPath, root, startNanos, "bulk-stopped(" + parallelism + ")");
@@ -253,7 +258,9 @@ public final class MacBulkScanner implements Scanner {
 
 	@Override
 	public void cancel() {
-		outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_CANCELLED);
+		if (!outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_CANCELLED)) {
+			return;
+		}
 		ForkJoinPool p = pool;
 		if (p != null)
 			p.shutdownNow();

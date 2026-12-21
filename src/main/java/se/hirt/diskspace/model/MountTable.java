@@ -137,20 +137,38 @@ public final class MountTable {
 		}
 		String[] f = line.split(" ", -1);
 		int sep = indexOfSeparator(f);
-		// Require the 6 fixed fields before '-', '-' itself, and exactly 3 trailing fields (fstype, source, superOpts).
-		if (sep < 6 || f.length != sep + 4) {
+		// Require the 6 fixed fields before '-', '-' itself, and at least 3 trailing fields (fstype, source, superOpts).
+		// Additional trailing space-separated tokens are accepted exclusively for WSL 9p drvfs superblock options, where
+		// the kernel prints literal spaces inside `aname=drvfs;path=C:\Program Files\...` while escaping mountPoint & source.
+		if (sep < 6 || f.length < sep + 4) {
 			throw new IOException("Malformed mountinfo line (invalid field count or '-' separator): " + line);
 		}
-		// Only mount_source (f[sep + 2]) may legitimately be empty in Linux mountinfo (e.g. mount -t tmpfs "" /mnt/x).
-		for (int i = 0; i < f.length; i++) {
+		// Only mount_source (f[sep + 2]) — or interior spaces inside a 9p drvfs superOpts tail — may be empty.
+		for (int i = 0; i <= sep + 3; i++) {
 			if (i != sep + 2 && f[i].isEmpty()) {
 				throw new IOException("Malformed mountinfo line (empty or double-spaced field): " + line);
+			}
+		}
+		String superOpts;
+		if (f.length == sep + 4) {
+			superOpts = f[sep + 3];
+		} else {
+			if (!"9p".equals(f[sep + 1]) || f[f.length - 1].isEmpty()) {
+				throw new IOException("Malformed mountinfo line (unexpected trailing tokens): " + line);
+			}
+			StringBuilder sb = new StringBuilder(f[sep + 3]);
+			for (int i = sep + 4; i < f.length; i++) {
+				sb.append(' ').append(f[i]);
+			}
+			superOpts = sb.toString();
+			if (!hasDrvfsSuperOption(superOpts)) {
+				throw new IOException("Malformed 9p mountinfo line (unexpected spaces in super options): " + line);
 			}
 		}
 		if (!isUnsignedDecimal(f[0]) || !isUnsignedDecimal(f[1]) || !isDevicePair(f[2])) {
 			throw new IOException("Malformed mountinfo IDs or major:minor device in line: " + line);
 		}
-		if (!isMountOptions(f[5]) || !isMountOptions(f[sep + 3])) {
+		if (!isMountOptions(f[5]) || !isMountOptions(superOpts)) {
 			throw new IOException("Invalid mount or superblock options in mountinfo line: " + line);
 		}
 		for (int i = 6; i < sep; i++) {
@@ -172,6 +190,10 @@ public final class MountTable {
 	private static boolean isMountOptions(String s) {
 		return "ro".equals(s) || "rw".equals(s)
 				|| (s.length() > 3 && (s.startsWith("ro,") || s.startsWith("rw,")));
+	}
+
+	private static boolean hasDrvfsSuperOption(String superOpts) {
+		return superOpts.startsWith("aname=drvfs;") || superOpts.contains(",aname=drvfs;");
 	}
 
 	private static boolean isUnsignedDecimal(String s) {

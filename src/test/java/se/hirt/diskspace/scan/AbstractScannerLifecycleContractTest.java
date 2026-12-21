@@ -276,6 +276,126 @@ public abstract class AbstractScannerLifecycleContractTest<S extends Scanner> {
 		}
 	}
 
+	@Test
+	void lateCancelDuringOnCompleteDoesNotInterruptCallbackThread() throws Exception {
+		Path root = createStandardFixture(tempDir);
+		S scanner = createScanner();
+		CountDownLatch enteredCallback = new CountDownLatch(1);
+		CountDownLatch allowCallbackExit = new CountDownLatch(1);
+		CountDownLatch finishedCallback = new CountDownLatch(1);
+		AtomicBoolean callbackReleased = new AtomicBoolean();
+		AtomicBoolean callbackInterrupted = new AtomicBoolean(true);
+
+		try {
+			scanner.scan(root, new Scanner.ScanListener() {
+				@Override
+				public void onStart(DirectoryNode liveRoot) {
+				}
+
+				@Override
+				public void onProgress(long files, long bytes, String currentPath) {
+				}
+
+				@Override
+				public void onComplete(DirectoryNode completedRoot) {
+					enteredCallback.countDown();
+					boolean released = false;
+					try {
+						released = allowCallbackExit.await(5, TimeUnit.SECONDS);
+					} catch (InterruptedException ie) {
+						Thread.currentThread().interrupt();
+					}
+					callbackReleased.set(released);
+					callbackInterrupted.set(Thread.currentThread().isInterrupted());
+					Thread.interrupted(); // clear in case a broken scanner did interrupt us
+					finishedCallback.countDown();
+				}
+
+				@Override
+				public void onError(Throwable t) {
+					finishedCallback.countDown();
+				}
+			});
+
+			assertTrue(enteredCallback.await(10, TimeUnit.SECONDS), "onComplete was never entered");
+			scanner.cancel();
+			allowCallbackExit.countDown();
+			assertTrue(finishedCallback.await(10, TimeUnit.SECONDS), "onComplete did not finish");
+			assertTrue(callbackReleased.get(), "onComplete did not await release latch cleanly");
+			assertFalse(callbackInterrupted.get(),
+					"Late cancel() after RUNNING -> DISPATCHED must not interrupt the running terminal callback thread");
+		} finally {
+			allowCallbackExit.countDown();
+		}
+	}
+
+	@Test
+	void lateCancelDuringOnStoppedDoesNotInterruptCallbackThread() throws Exception {
+		S probe = createScanner();
+		if (!probe.supportsStopScan()) {
+			return;
+		}
+		BlockingScanHandle<S> blocking = createBlockingScan(tempDir);
+		CountDownLatch enteredCallback = new CountDownLatch(1);
+		CountDownLatch allowCallbackExit = new CountDownLatch(1);
+		CountDownLatch finishedCallback = new CountDownLatch(1);
+		AtomicBoolean callbackReleased = new AtomicBoolean();
+		AtomicBoolean callbackInterrupted = new AtomicBoolean(true);
+
+		try {
+			blocking.scanner().scan(blocking.root(), new Scanner.ScanListener() {
+				@Override
+				public void onStart(DirectoryNode liveRoot) {
+				}
+
+				@Override
+				public void onProgress(long files, long bytes, String currentPath) {
+				}
+
+				@Override
+				public void onComplete(DirectoryNode completedRoot) {
+					finishedCallback.countDown();
+				}
+
+				@Override
+				public void onStopped(DirectoryNode partialRoot) {
+					enteredCallback.countDown();
+					boolean released = false;
+					try {
+						released = allowCallbackExit.await(5, TimeUnit.SECONDS);
+					} catch (InterruptedException ie) {
+						Thread.currentThread().interrupt();
+					}
+					callbackReleased.set(released);
+					callbackInterrupted.set(Thread.currentThread().isInterrupted());
+					Thread.interrupted();
+					finishedCallback.countDown();
+				}
+
+				@Override
+				public void onError(Throwable t) {
+					finishedCallback.countDown();
+				}
+			});
+
+			assertTrue(blocking.awaitWorkerEntered(10, TimeUnit.SECONDS), "Worker never entered blocking seam");
+			blocking.scanner().stopScan();
+			blocking.releaseWorkers();
+
+			assertTrue(enteredCallback.await(10, TimeUnit.SECONDS), "onStopped was never entered");
+			blocking.scanner().cancel();
+			allowCallbackExit.countDown();
+			assertTrue(finishedCallback.await(10, TimeUnit.SECONDS), "onStopped did not finish");
+			assertTrue(callbackReleased.get(), "onStopped did not await release latch cleanly");
+			assertFalse(callbackInterrupted.get(),
+					"Late cancel() during onStopped must not interrupt the running terminal callback thread");
+		} finally {
+			allowCallbackExit.countDown();
+			blocking.releaseWorkers();
+			blocking.awaitCoordinatorTerminated(5, TimeUnit.SECONDS);
+		}
+	}
+
 	private static void assertAllDoneAndSorted(DirectoryNode node) {
 		assertEquals(DirectoryNode.ScanState.DONE, node.state(), "Node not marked DONE: " + node.name());
 		assertTrue(node.isSortStableByTotalBytes(), "Node children not sorted: " + node.name());

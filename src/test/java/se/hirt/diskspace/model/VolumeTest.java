@@ -29,8 +29,10 @@
 package se.hirt.diskspace.model;
 
 import java.io.IOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.FileStore;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileAttributeView;
 import java.nio.file.attribute.FileStoreAttributeView;
@@ -239,6 +241,95 @@ class VolumeTest {
 				mountedNoLetter, mountsDir, storeE, stores, p -> {
 					throw new IOException("dangling reparse target");
 				}));
+	}
+
+	@Test
+	void macOsApfsFirmlinksResolveAsSubfoldersWhileActualMountsResolveAsVolumeRoots(@TempDir Path dir)
+			throws IOException {
+		final Long systemSnapshotDev = 0x01000010L;
+		final Long dataVolDev = 0x01000012L;
+		final Long vmVolDev = 0x01000013L;
+		final Long externalUsbDev = 0x01000025L;
+		final Long devfsDev = 0x02000001L;
+
+		Path simRoot = dir.resolve("mac").toAbsolutePath().normalize();
+		Path apfsData = simRoot.resolve("System/Volumes/Data");
+		Path apfsVm = simRoot.resolve("System/Volumes/VM");
+		Path systemVolumes = simRoot.resolve("System/Volumes");
+		Path devDir = simRoot.resolve("dev");
+		Path users = simRoot.resolve("Users");
+		Path usersMarcus = users.resolve("marcus");
+		Path applications = simRoot.resolve("Applications");
+		Path library = simRoot.resolve("Library");
+		Path opt = simRoot.resolve("opt");
+		Path usr = simRoot.resolve("usr");
+		Path usrLocal = usr.resolve("local");
+		Path volumesDir = simRoot.resolve("Volumes");
+		Path externalSsd = volumesDir.resolve("ExternalSSD");
+
+		Volume.PosixDevLookup devLookup = (path, options) -> {
+			if (path.equals(apfsData) || path.equals(users) || path.equals(usersMarcus)
+					|| path.equals(applications) || path.equals(library) || path.equals(opt)
+					|| path.equals(usrLocal) || path.equals(volumesDir)) {
+				return dataVolDev;
+			}
+			if (path.equals(apfsVm))
+				return vmVolDev;
+			if (path.equals(externalSsd))
+				return externalUsbDev;
+			if (path.equals(devDir))
+				return devfsDev;
+			return systemSnapshotDev;
+		};
+
+		// Top-level and nested APFS firmlinks from "/" into /System/Volumes/Data must be subfolders (false):
+		assertFalse(Volume.isPosixVolumeRoot(users, simRoot, apfsData, devLookup));
+		assertFalse(Volume.isPosixVolumeRoot(applications, simRoot, apfsData, devLookup));
+		assertFalse(Volume.isPosixVolumeRoot(library, simRoot, apfsData, devLookup));
+		assertFalse(Volume.isPosixVolumeRoot(opt, simRoot, apfsData, devLookup));
+		assertFalse(Volume.isPosixVolumeRoot(volumesDir, simRoot, apfsData, devLookup));
+		assertFalse(Volume.isPosixVolumeRoot(usrLocal, usr, apfsData, devLookup));
+
+		// Ordinary subfolders inside Data also stay subfolders (false):
+		assertFalse(Volume.isPosixVolumeRoot(usersMarcus, users, apfsData, devLookup));
+
+		// Actual volume mount points (/System/Volumes/Data itself, /System/Volumes/VM, /Volumes/ExternalSSD, /dev) are true:
+		assertTrue(Volume.isPosixVolumeRoot(apfsData, systemVolumes, apfsData, devLookup));
+		assertTrue(Volume.isPosixVolumeRoot(apfsVm, systemVolumes, apfsData, devLookup));
+		assertTrue(Volume.isPosixVolumeRoot(externalSsd, volumesDir, apfsData, devLookup));
+		assertTrue(Volume.isPosixVolumeRoot(devDir, simRoot, apfsData, devLookup));
+
+		// Missing /System/Volumes/Data (NoSuchFileException on non-Volume-Group macOS) allows real separate mounts:
+		assertTrue(Volume.isPosixVolumeRoot(externalSsd, volumesDir, apfsData, (path, options) -> {
+			if (path.equals(apfsData))
+				throw new NoSuchFileException(path.toString());
+			return devLookup.devOf(path, options);
+		}));
+
+		// Unreadable /System/Volumes/Data (e.g. AccessDeniedException / sandbox failure) fails closed so /Users never
+		// promotes to volumeRoot=true:
+		assertFalse(Volume.isPosixVolumeRoot(users, simRoot, apfsData, (path, options) -> {
+			if (path.equals(apfsData))
+				throw new AccessDeniedException(path.toString());
+			return devLookup.devOf(path, options);
+		}));
+
+		// Null parent device fails closed:
+		assertFalse(Volume.isPosixVolumeRoot(externalSsd, volumesDir, apfsData,
+				(path, options) -> path.equals(volumesDir) ? null : externalUsbDev));
+	}
+
+	@Test
+	@EnabledOnOs(OS.MAC)
+	void macOsLiveFirmlinkedSystemFoldersAreNotVolumeRoots() {
+		for (String name : new String[]{"Users", "Applications", "Library"}) {
+			Path p = Path.of("/" + name);
+			if (Files.isDirectory(p)) {
+				Volume v = Volume.from(p);
+				assertFalse(v.volumeRoot(), p + " is an APFS firmlinked folder, not a volume root");
+				assertEquals(name, v.displayName());
+			}
+		}
 	}
 
 	@Test

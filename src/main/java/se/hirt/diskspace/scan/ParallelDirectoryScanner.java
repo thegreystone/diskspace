@@ -191,7 +191,11 @@ public final class ParallelDirectoryScanner implements Scanner {
 				return;
 			}
 			if (denied > 0) {
-				listener.onPermissionsDenied(denied);
+				try {
+					listener.onPermissionsDenied(denied);
+				} catch (RuntimeException e) {
+					LOG.log(Level.WARNING, "onPermissionsDenied listener threw", e);
+				}
 			}
 			if (stopped) {
 				ScanTiming.log(LOG, rootPath, root, startNanos, strategy + "-stopped(" + parallelism + ")");
@@ -216,7 +220,9 @@ public final class ParallelDirectoryScanner implements Scanner {
 
 	@Override
 	public void cancel() {
-		outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_CANCELLED);
+		if (!outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_CANCELLED)) {
+			return;
+		}
 		ForkJoinPool p = pool;
 		if (p != null)
 			p.shutdownNow();

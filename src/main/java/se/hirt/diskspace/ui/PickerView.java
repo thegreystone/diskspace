@@ -932,11 +932,11 @@ public final class PickerView {
 		switch (s) {
 		case AUTO -> sb.append("Pick the fastest available scanner per disk.\n")
 				.append("NTFS on Windows with admin uses the MFT scanner;\n")
-				.append("local volumes on macOS use the bulk scanner; everything\n")
-				.append("else falls back to parallel walking sized to the profile.");
-		case BULK -> sb.append("Force the macOS bulk scanner (getattrlistbulk).\n")
-				.append("Falls back to parallel walking on non-Mac builds or\n")
-				.append("network volumes where per-syscall amortisation loses.");
+				.append("local volumes on macOS and Linux use the bulk scanner;\n")
+				.append("everything else falls back to parallel walking sized to the profile.");
+		case BULK -> sb.append("Force the native bulk scanner (getattrlistbulk on macOS,\n")
+				.append("getdents64 + statx on Linux). Falls back to parallel walking\n")
+				.append("on unsupported builds or network volumes.");
 		case MFT -> sb.append("Force the MFT scanner. Falls back to parallel walking\n")
 				.append("when the volume isn't NTFS or the process isn't elevated.");
 		case PARALLEL -> sb.append("Always use the parallel directory-walking scanner with\n")

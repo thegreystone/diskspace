@@ -41,6 +41,7 @@ public record Volume(String displayName, String deviceName, Path root, long tota
                      long usedBytes, String fsType, StorageProfile storageProfile, boolean volumeRoot) {
 
 	private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(Volume.class.getName());
+	static final Path MAC_APFS_DATA_VOLUME = Path.of("/System/Volumes/Data");
 
 	public Volume(
 			String displayName, String deviceName, Path root,
@@ -303,7 +304,9 @@ public record Volume(String displayName, String deviceName, Path root, long tota
 	 *       filesystems, Btrfs subvolumes, and unsubsumed network shares qualify while plain subfolders and
 	 *       subdirectory bind mounts report {@code false}.</li>
 	 *   <li>On POSIX platforms (macOS, or Linux without readable {@code mountinfo}), {@code unix:dev} must differ from
-	 *       {@code parent}'s {@code unix:dev} without throwing.</li>
+	 *       {@code parent}'s {@code unix:dev} without throwing, and must not merely be a macOS APFS firmlink from the
+	 *       sealed System snapshot ({@code /}) into {@code /System/Volumes/Data} (such as {@code /Users},
+	 *       {@code /Applications}, {@code /Library}, {@code /opt}, or {@code /usr/local}).</li>
 	 *   <li>On Windows (where {@code unix:dev} throws {@link UnsupportedOperationException}), {@code resolved}'s
 	 *       {@link FileStore} must differ from {@code parent}'s {@link FileStore} and {@code resolved.toRealPath()}
 	 *       must remain at a filesystem/mount root rather than resolving through a cross-drive junction into an
@@ -328,9 +331,11 @@ public record Volume(String displayName, String deviceName, Path root, long tota
 			return linuxMount.get();
 
 		try {
-			Object dev = Files.getAttribute(resolved, "unix:dev", LinkOption.NOFOLLOW_LINKS);
-			Object parentDev = Files.getAttribute(parent, "unix:dev");
-			return dev != null && !dev.equals(parentDev);
+			return isPosixVolumeRoot(
+					resolved,
+					parent,
+					MacVolumeInfo.isMac() ? MAC_APFS_DATA_VOLUME : null,
+					(path, options) -> Files.getAttribute(path, "unix:dev", options));
 		} catch (UnsupportedOperationException notUnix) {
 			// Windows — check FileStore boundary and canonical real-path mount root below.
 		} catch (IOException | IllegalArgumentException | SecurityException e) {
@@ -338,6 +343,41 @@ public record Volume(String displayName, String deviceName, Path root, long tota
 		}
 
 		return isWindowsVolumeMountPoint(resolved, parent, targetStore, Files::getFileStore, Path::toRealPath);
+	}
+
+	@FunctionalInterface
+	interface PosixDevLookup {
+		Object devOf(Path path, LinkOption... options) throws IOException;
+	}
+
+	static boolean isPosixVolumeRoot(
+			Path resolved, Path parent, Path apfsDataVolume, PosixDevLookup devLookup)
+			throws IOException {
+		Object dev = devLookup.devOf(resolved, LinkOption.NOFOLLOW_LINKS);
+		if (dev == null)
+			return false;
+		Object parentDev = devLookup.devOf(parent);
+		if (parentDev == null || dev.equals(parentDev))
+			return false;
+		// On macOS APFS Volume Groups, "/" is a read-only sealed System snapshot while mutable system
+		// directories (/Users, /Applications, /Library, /opt, /private, /Volumes, /cores, /usr/local,
+		// /System/Library/Caches, etc. — see /usr/share/firmlinks) are bi-directional APFS firmlinks into
+		// /System/Volumes/Data. Their unix:dev matches Data rather than their parent on "/", even though
+		// they are folders inside Data rather than mounted volumes of their own.
+		if (apfsDataVolume != null && !resolved.equals(apfsDataVolume)) {
+			try {
+				Object dataDev = devLookup.devOf(apfsDataVolume);
+				if (dataDev == null || dev.equals(dataDev)) {
+					return false;
+				}
+			} catch (NoSuchFileException missingApfsData) {
+				// No /System/Volumes/Data volume on this macOS layout.
+			} catch (IOException | SecurityException e) {
+				// Fail closed if /System/Volumes/Data cannot be inspected so APFS firmlinks never promote to volumeRoot.
+				return false;
+			}
+		}
+		return true;
 	}
 
 	@FunctionalInterface
@@ -406,8 +446,7 @@ public record Volume(String displayName, String deviceName, Path root, long tota
 		if (!"/".equals(root.toString())) {
 			return root;
 		}
-		Path dataVol = Path.of("/System/Volumes/Data");
-		return Files.isDirectory(dataVol) ? dataVol : root;
+		return Files.isDirectory(MAC_APFS_DATA_VOLUME) ? MAC_APFS_DATA_VOLUME : root;
 	}
 
 	static boolean isPseudoFs(String type) {

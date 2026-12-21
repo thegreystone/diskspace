@@ -256,6 +256,9 @@ class MountTableTest {
 		lines.add("51 29 0:4 net:[4026531840] /run/netns/blue rw - nsfs nsfs rw");
 		// Empty mount_source (e.g. `mount -t tmpfs "" /mnt/empty-src`) produces two spaces between fstype and superOpts:
 		lines.add("412 30 0:58 / /mnt/empty-src rw,relatime shared:230 - tmpfs  rw,inode64");
+		// WSL2 9p drvfs superblock options containing a literal space inside `path=C:\Program Files\Docker`:
+		lines.add("558 453 0:154 / /mnt/example rw,noatime - 9p C:\\134Program\\040Files\\134Docker "
+				+ "rw,dirsync,aname=drvfs;path=C:\\Program Files\\Docker;symlinkroot=/mnt/,mmap,access=client,msize=65536,trans=fd,rfd=7,wfd=7");
 
 		var active = MountTable.parseActiveMountPoints(lines);
 		assertTrue(active.contains(Path.of("/").toAbsolutePath().normalize()));
@@ -268,6 +271,7 @@ class MountTableTest {
 		assertTrue(active.contains(Path.of("/tmp").toAbsolutePath().normalize()));
 		assertTrue(active.contains(Path.of("/run/netns/blue").toAbsolutePath().normalize()));
 		assertTrue(active.contains(Path.of("/mnt/empty-src").toAbsolutePath().normalize()));
+		assertTrue(active.contains(Path.of("/mnt/example").toAbsolutePath().normalize()));
 	}
 
 	@Test
@@ -287,6 +291,15 @@ class MountTableTest {
 				List.of("20 10 8:1 / /this rw rw - ext4 /dev/sda rw")));
 		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
 				List.of("20 10 8:1 / /mnt/disk rw - ext4 /dev/sda badopts")));
+		// Extra trailing tokens on non-9p or unescaped spaces in 9p mount_source must still fail closed:
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("20 10 8:1 / /mnt/disk rw - ext4 /dev/sda rw extra")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("558 453 0:154 / /mnt/example rw - 9p C:\\Program Files\\Docker rw,aname=drvfs;path=C:\\Program Files\\Docker;")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("558 453 0:154 / /mnt/example rw - 9p share rw,trans=tcp extra")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("558 453 0:154 / /mnt/example rw - 9p share rw,foo=aname=drvfs;bar extra")));
 
 		// Mixed valid root + single-space malformed mount path must reject the entire read:
 		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(List.of(
