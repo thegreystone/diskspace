@@ -70,10 +70,13 @@ import java.util.Locale;
  * {@link #getdents64}, {@link #statx}) use the standard {@link Transition#TO_NATIVE} transition (wrapped in single-call
  * static helpers free of exception edges) so slow or sleeping disks and network mounts never stall Substrate VM GC
  * safepoints. Note that Substrate VM's return-from-native safepoint slow path does not save/restore {@code errno} if a
- * safepoint triggers mid-call and runs pending VM actions; because {@link #errno()} is only read after a call has
- * already returned a negative failure code, a safepoint collision can at worst degrade the {@link IOException} subtype
- * (never corrupting metadata on {@code rc >= 0}). Short local calls whose {@code errno} drives control-flow fallback
- * (such as {@code renameat2(..., RENAME_NOREPLACE)}) use {@link Transition#NO_TRANSITION}.
+ * safepoint triggers mid-call and runs pending VM actions. {@link #errno()} is only read after a call has already
+ * returned a failure code, so metadata from a successful call ({@code rc >= 0}) is never affected, but a failed call
+ * can then be misclassified: the {@link IOException} subtype can be wrong, a real {@code EINTR} can go unretried (the
+ * entry or directory is skipped), and an {@code EACCES}/{@code EPERM} can be left out of the permission-denied count.
+ * The {@code errno-stress} command of {@code LinuxNativeProbe} (test tree) measures how often this happens. Short local
+ * calls whose {@code errno} drives control-flow fallback (such as {@code renameat2(..., RENAME_NOREPLACE)}) use
+ * {@link Transition#NO_TRANSITION}.
  */
 @Platforms(Platform.LINUX.class)
 public final class Linux {
