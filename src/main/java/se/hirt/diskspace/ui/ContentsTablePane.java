@@ -76,6 +76,8 @@ final class ContentsTablePane {
 	interface Callbacks {
 		Color nodeColor(DirectoryNode node);
 
+		boolean isStaged(Entry entry);
+
 		void drillInto(DirectoryNode node);
 
 		void emitUserAction(String key, String operation);
@@ -228,6 +230,8 @@ final class ContentsTablePane {
 		// file count (it's always 0 for synthetic).
 		String headerLeft = viewRoot.path() != null ? viewRoot.path().toString() : viewRoot.name();
 		String headerRight = viewRoot.path() != null ? "   " + viewRoot.totalFileCount() + " files" : "";
+		if (viewRoot.totalsApproximate())
+			headerRight += "   ·   Approximate totals — rescan to update";
 		// Inaccessible count is a scan-level concept; surface it only at the scan root
 		// so it doesn't read as "this directory has N inaccessible" while drilled in.
 		if (viewRoot == scanRoot && lastPermDeniedCount > 0) {
@@ -249,7 +253,7 @@ final class ContentsTablePane {
 		// as real file rows. Including them here would double-represent every large file in the
 		// table — and worse, the delete-completion path treats any directory-style row as a real
 		// directory, so staging a synthetic node would route through parent.removeChild (which
-		// adjusts file counts) instead of parent.removeFile, leaving the actual file row stale
+		// adjusts file counts) instead of parent.removeDeletedFiles, leaving the actual file row stale
 		// in the table.
 		List<Entry> entries = new ArrayList<>(viewRoot.children().size() + currentFiles.size());
 		for (DirectoryNode c : viewRoot.children()) {
@@ -487,6 +491,7 @@ final class ContentsTablePane {
 				int idx = getIndex();
 				boolean odd = (idx & 1) == 1;
 				Entry item = getItem();
+				setOpacity(item != null && callbacks.isStaged(item) ? 0.5 : 1.0);
 				String bg;
 				if (isSelected()) {
 					bg = css(s.accent().deriveColor(0, 1.0, 1.0, 0.55));

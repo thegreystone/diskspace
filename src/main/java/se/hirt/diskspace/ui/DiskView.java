@@ -63,6 +63,7 @@ import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.platform.Capabilities;
 import se.hirt.diskspace.scan.Scanner;
 import se.hirt.diskspace.settings.Settings;
+import se.hirt.diskspace.ui.DeleteWorker.DeleteResult;
 import se.hirt.diskspace.ui.DeleteWorker.StagedItem;
 import se.hirt.diskspace.ui.DirectoryFileLoader.Entry;
 import se.hirt.diskspace.ui.OverlayCards.HelpRow;
@@ -84,6 +85,7 @@ import se.hirt.diskspace.ui.theme.Theme;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -97,6 +99,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -166,6 +169,9 @@ public final class DiskView {
 	 */
 	private final List<Runnable> styleRefreshers = new ArrayList<>();
 	private final Volume target;
+	private final UnaryOperator<Volume> spaceQuery;
+	private Volume displayVolume;
+	private long spaceRequest;
 
 	private final DiskViewTelemetry telemetry = new DiskViewTelemetry();
 	private final StagingTray stagingTray;
@@ -238,6 +244,7 @@ public final class DiskView {
 	private static final class ScanRunState {
 		final long generation;
 		final Scanner scanner;
+		final boolean physical;
 		volatile ProgressSnapshot progress = ProgressSnapshot.EMPTY;
 		volatile long permDeniedCount;
 		volatile MacHiddenSpace.HiddenSpace cachedHidden;
@@ -246,6 +253,7 @@ public final class DiskView {
 		ScanRunState(long generation, Scanner scanner) {
 			this.generation = generation;
 			this.scanner = scanner;
+			this.physical = scanner != null && scanner.usesPhysicalSize();
 		}
 	}
 
@@ -324,7 +332,14 @@ public final class DiskView {
 
 	/** Initializes the view with a single-use scanner factory and trash provider without starting a scan. */
 	DiskView(Volume target, ColorScheme initialScheme, Supplier<Scanner> scannerFactory, Capabilities.Trash trash) {
+		this(target, initialScheme, scannerFactory, trash, Volume::refreshSpace);
+	}
+
+	DiskView(Volume target, ColorScheme initialScheme, Supplier<Scanner> scannerFactory, Capabilities.Trash trash,
+			UnaryOperator<Volume> spaceQuery) {
 		this.target = target;
+		this.spaceQuery = spaceQuery;
+		this.displayVolume = target;
 		this.scheme = initialScheme;
 		// Build the resolver from the persisted coloring mode. New tabs honour the saved choice;
 		// the C keybinding can swap it later in this tab — see cycleColoringMode().
@@ -340,8 +355,14 @@ public final class DiskView {
 			case VORONOI -> voronoi;
 		};
 
-		// Visualization host — visualisations call back here for redraws + colour lookup. Wiring this up before
-		// they're used downstream (they're constructed via field initialisers above).
+		this.stagingTray = new StagingTray(trash, () -> this.scheme, styleRefreshers,
+				() -> activeScanState.physical, this::updateAfterDelete);
+		stagingTray.setScanning(scanning);
+		// Keep staging feedback outside the resolver so it never enters the colour cache.
+		NodeColorResolver canvasColors = node -> {
+			Color base = nodeColors.colorFor(node);
+			return node != null && stagingTray.isStaged(node.path()) ? base.interpolate(scheme.background(), 0.6) : base;
+		};
 		VisualizationHost vizHost = new VisualizationHost() {
 			@Override
 			public void requestRedraw(String trigger) {
@@ -350,7 +371,7 @@ public final class DiskView {
 
 			@Override
 			public NodeColorResolver colors() {
-				return nodeColors;
+				return canvasColors;
 			}
 
 			@Override
@@ -362,7 +383,6 @@ public final class DiskView {
 		heatmap.attach(vizHost);
 		voronoi.attach(vizHost);
 
-		this.stagingTray = new StagingTray(trash, () -> this.scheme, styleRefreshers, this::updateAfterDelete);
 		this.pathContextMenu = new PathContextMenu(new PathContextMenu.ViewCallbacks() {
 			@Override
 			public void toggleHelp() {
@@ -388,6 +408,11 @@ public final class DiskView {
 			@Override
 			public void toggleFreeSpace() {
 				toggleHideFreeSpace();
+			}
+
+			@Override
+			public boolean volumeRoot() {
+				return target.volumeRoot();
 			}
 
 			@Override
@@ -489,6 +514,18 @@ public final class DiskView {
 					}
 
 					@Override
+					public boolean isStaged(Entry entry) {
+						if (stagingTray.isEmpty())
+							return false;
+						try {
+							StagedItem item = entryToStaged(entry);
+							return item != null && stagingTray.isStaged(item.path());
+						} catch (InvalidPathException e) {
+							return false;
+						}
+					}
+
+					@Override
 					public void drillInto(DirectoryNode node) {
 						select(node);
 					}
@@ -517,7 +554,11 @@ public final class DiskView {
 		rightSplit.setOrientation(Orientation.VERTICAL);
 		styleRefreshers.add(() -> rightSplit.setStyle(bg(scheme.background())));
 		rightSplit.getItems().add(contentsPane.table());
-		stagingTray.items().addListener((ListChangeListener<StagedItem>) c -> updateStagingVisibility());
+		stagingTray.items().addListener((ListChangeListener<StagedItem>) c -> {
+			updateStagingVisibility();
+			contentsPane.refreshCells();
+			redrawWith("staging");
+		});
 
 		BorderPane right = new BorderPane(rightSplit);
 		right.setTop(contentsPane.headerBar());
@@ -626,7 +667,7 @@ public final class DiskView {
 	void setTestTree(DirectoryNode testRoot) {
 		this.scanRoot = testRoot;
 		this.viewRoot = testRoot;
-		this.scanning = false;
+		setScanning(false);
 		refreshTable();
 	}
 
@@ -650,8 +691,17 @@ public final class DiskView {
 		return scanRoot;
 	}
 
+	Volume displayVolume() {
+		return displayVolume;
+	}
+
 	boolean isScanning() {
 		return scanning;
+	}
+
+	private void setScanning(boolean scanning) {
+		this.scanning = scanning;
+		stagingTray.setScanning(scanning);
 	}
 
 	long progressFiles() {
@@ -675,7 +725,7 @@ public final class DiskView {
 		Scanner s = state.scanner;
 		Scanner.HubState hub = s != null ? s.hubState() : Scanner.HubState.DEFAULT;
 		return new RenderContext(scanRoot, viewRoot, state.hiddenNode, hoverNode, hoveringHub,
-				hoveringFreeSpace, hoveringUnaccounted, hideFreeSpace, target, scanning,
+				hoveringFreeSpace, hoveringUnaccounted, hideFreeSpace, displayVolume, scanning,
 				p.files(), p.bytes(), p.path(), hub);
 	}
 
@@ -887,9 +937,11 @@ public final class DiskView {
 	// ---- staging & post-delete tree updates ------------------------------
 
 	void handleDeleteKey() {
+		if (stagingTray.isDeleting())
+			return;
 		// Priority:
 		//  1. If staging table has rows selected → unstage those.
-		//  2. Else if contents table has rows selected → stage those.
+		//  2. Else if contents table has rows selected → toggle those.
 		//  3. Else if drilled in → stage the current viewRoot section.
 		if (stagingTray.removeSelectedIfFocused())
 			return;
@@ -910,9 +962,7 @@ public final class DiskView {
 	private void stageCurrentSelection() {
 		ObservableList<Entry> contentsSel = contentsPane.selectedItems();
 		if (!contentsSel.isEmpty()) {
-			for (Entry entry : new ArrayList<>(contentsSel)) {
-				stagingTray.stage(entryToStaged(entry));
-			}
+			stagingTray.toggle(contentsSel.stream().map(this::entryToStaged).toList());
 			return;
 		}
 		if (viewRoot != null && viewRoot != scanRoot) {
@@ -950,9 +1000,15 @@ public final class DiskView {
 		}
 	}
 
-	void updateAfterDelete(List<StagedItem> deleted) {
-		if (deleted.isEmpty())
+	void updateAfterDelete(DeleteResult result) {
+		// A failed recursive deletion can already have unlinked some of its children.
+		contentsPane.invalidateListedFiles();
+		if (target.volumeRoot())
+			refreshVolumeSpace(() -> redrawWith("volume-space"));
+		if (result.deleted().isEmpty()) {
+			refreshTable();
 			return;
+		}
 
 		// Snapshot the pre-delete layout so we can lerp from it to the post-delete layout. Only meaningful in
 		// sunburst mode — treemap layouts shuffle every rectangle.
@@ -964,10 +1020,7 @@ public final class DiskView {
 				animateRemoval ? sunburst.computeLayout(viewRoot, canvasW, canvasH, beforeCtx) : null;
 		DirectoryNode previousViewRoot = viewRoot;
 
-		boolean filesListChanged = false;
-		boolean viewRootInvalidated = false;
-
-		for (StagedItem si : deleted) {
+		for (StagedItem si : result.deleted()) {
 			if (si.isDirectory()) {
 				DirectoryNode node = si.dirNode();
 				DirectoryNode parent = si.parentNode();
@@ -975,36 +1028,28 @@ public final class DiskView {
 					parent.removeChild(node);
 				}
 				if (node != null && isAncestorOrSame(node, viewRoot)) {
-					viewRootInvalidated = true;
+					viewRoot = parent != null ? parent : scanRoot;
 				}
-			} else {
-				DirectoryNode parent = si.parentNode();
-				if (parent != null) {
-					parent.removeFile(si.sizeAtStaging());
-					if (parent == viewRoot)
-						filesListChanged = true;
-				}
+				forwardStack.removeIf(destination -> isAncestorOrSame(node, destination));
 			}
 		}
-
-		if (viewRootInvalidated) {
-			// Walk up until we find a node still attached to the tree.
-			DirectoryNode v = viewRoot;
-			while (v != null && v != scanRoot && isOrphaned(v)) {
-				v = v.parent();
-			}
-			viewRoot = (v != null) ? v : scanRoot;
-			forwardStack.clear();
-		}
+		result.files().forEach((parent, delta) -> {
+			parent.removeDeletedFiles(delta.names(), delta.bytes(), delta.count(), FILE_SECTOR_THRESHOLD);
+			if (delta.approximate())
+				parent.markTotalsApproximate();
+		});
+		rankCache.clear();
+		stableRankCache.clear();
+		nodeColors.setScanRoot(scanRoot);
+		voronoi.layoutWillChange();
+		if (currentVisualization == heatmap)
+			heatmap.layoutWillChange();
 
 		// Hover state can be stale (e.g., hovering a sector that was just deleted).
 		hoverNode = null;
 		hoveringHub = false;
-
-		if (filesListChanged) {
-			// Force file-list re-read for current viewRoot (its files moved to trash on disk).
-			contentsPane.invalidateListedFiles();
-		}
+		hoveringFreeSpace = false;
+		hoveringUnaccounted = false;
 
 		refreshTable();
 		rebuildBreadcrumb();
@@ -1030,14 +1075,31 @@ public final class DiskView {
 		return false;
 	}
 
-	private static boolean isOrphaned(DirectoryNode node) {
-		DirectoryNode parent = node.parent();
-		return parent != null && !parent.children().contains(node);
+	private void refreshVolumeSpace(Runnable onReady) {
+		ScanRunState state = activeScanState;
+		long request = ++spaceRequest;
+		Volume previous = displayVolume;
+		Thread.startVirtualThread(() -> {
+			Volume updated = spaceQuery.apply(previous);
+			Platform.runLater(() -> {
+				if (state != activeScanState || request != spaceRequest)
+					return;
+				if (!updated.equals(displayVolume)) {
+					displayVolume = updated;
+					voronoi.layoutWillChange();
+				}
+				onReady.run();
+			});
+		});
 	}
 
 	// ---- scanning --------------------------------------------------------
 
 	void rescan() {
+		if (stagingTray.isDeleting())
+			return;
+		stagingTray.clear();
+		voronoi.layoutWillChange();
 		// Replace activeScanState BEFORE cancelling so any callback already in flight or queued on the FX thread
 		// from the superseded scanner writes only to its detached ScanRunState and is dropped.
 		ScanRunState previous = activeScanState;
@@ -1057,7 +1119,7 @@ public final class DiskView {
 		hoveringFreeSpace = false;
 		hoveringUnaccounted = false;
 		forwardStack.clear();
-		scanning = true;
+		setScanning(true);
 		// Resets both caches on the resolver — old colours and palette allocations would otherwise carry over
 		// into the next scan tree.
 		nodeColors.setScanRoot(null);
@@ -1067,21 +1129,26 @@ public final class DiskView {
 		sunburst.cancelAnimation();
 		rebuildBreadcrumb();
 		redrawWith("rescan");
-		startScan();
+		// Supersede any outstanding post-delete query. Hidden and the chart must start the new
+		// scan with the same volume figures, even if the old query completes last.
+		if (target.volumeRoot())
+			refreshVolumeSpace(this::startScan);
+		else
+			startScan();
 	}
 
-	private void logScanSummary(DirectoryNode root, ScanRunState runState) {
+	private void logScanSummary(DirectoryNode root, ScanRunState runState, Volume volume) {
 		List<DirectoryNode> children = new ArrayList<>(root.children());
 		children.sort(Comparator.comparingLong(DirectoryNode::totalBytes).reversed());
 
 		StringBuilder sb = new StringBuilder();
-		sb.append(String.format("Scan complete: %s%n", target.displayName()));
-		sb.append(String.format("  Volume total : %s%n", humanSize(target.totalBytes())));
-		sb.append(String.format("  OS used      : %s%n", humanSize(target.usedBytes())));
-		sb.append(String.format("  OS free      : %s%n", humanSize(target.usableBytes())));
+		sb.append(String.format("Scan complete: %s%n", volume.displayName()));
+		sb.append(String.format("  Volume total : %s%n", humanSize(volume.totalBytes())));
+		sb.append(String.format("  OS used      : %s%n", humanSize(volume.usedBytes())));
+		sb.append(String.format("  OS free      : %s%n", humanSize(volume.usableBytes())));
 		sb.append(String.format("  Scanned      : %s  (%d files)%n", humanSize(root.totalBytes()),
 				root.totalFileCount()));
-		long delta = root.totalBytes() - target.usedBytes();
+		long delta = root.totalBytes() - volume.usedBytes();
 		if (delta > 0) {
 			// Scanner sum exceeds OS-reported used space; APFS clones are the usual cause.
 			sb.append(String.format("  Overcounted  : %s%n", humanSize(delta)));
@@ -1168,6 +1235,7 @@ public final class DiskView {
 	}
 
 	private void doStartScan() {
+		final Volume volume = displayVolume;
 		final long gen = scanGeneration.incrementAndGet();
 		final Scanner currentScanner = Objects.requireNonNull(scannerFactory.get(), "scannerFactory returned null");
 		final ScanRunState runState = new ScanRunState(gen, currentScanner);
@@ -1184,8 +1252,9 @@ public final class DiskView {
 				// don't depend on the scan walk, and pre-injecting avoids the visual jump
 				// where the rest of the chart would shrink at scan completion to make
 				// room for a sector that was always going to be there.
-				long containerUsed = Math.max(0L, target.totalBytes() - target.usableBytes());
-				runState.cachedHidden = MacHiddenSpace.gather(target.root(), containerUsed, target.usedBytes());
+				long containerUsed = Math.max(0L, volume.totalBytes() - volume.usableBytes());
+				if (volume.volumeRoot())
+					runState.cachedHidden = MacHiddenSpace.gather(volume.root(), containerUsed, volume.usedBytes());
 				if (runState != activeScanState)
 					return;
 				injectHiddenInto(liveRoot, runState);
@@ -1196,7 +1265,7 @@ public final class DiskView {
 					nodeColors.setScanRoot(liveRoot);
 					nodeColors.setHiddenNode(runState.hiddenNode);
 					viewRoot = liveRoot;
-					scanning = true;
+					setScanning(true);
 					refreshTable();
 					rebuildBreadcrumb();
 					redrawWith("scan-start");
@@ -1226,7 +1295,7 @@ public final class DiskView {
 			public void onComplete(DirectoryNode result) {
 				if (runState != activeScanState)
 					return;
-				logScanSummary(result, runState);
+				logScanSummary(result, runState, volume);
 				injectFileChildrenInto(result);
 				// addChild() flips sortStableByTotalBytes back to false on every parent we injected
 				// into. Re-sort once so the synthetic sectors land in size-order alongside real
@@ -1236,7 +1305,7 @@ public final class DiskView {
 				Platform.runLater(() -> {
 					if (runState != activeScanState)
 						return;
-					scanning = false;
+					setScanning(false);
 					liveTicker.stop();
 					stopStrategyPulse();
 					ProgressSnapshot p = runState.progress;
@@ -1262,7 +1331,7 @@ public final class DiskView {
 				Platform.runLater(() -> {
 					if (runState != activeScanState)
 						return;
-					scanning = false;
+					setScanning(false);
 					liveTicker.stop();
 					stopStrategyPulse();
 					ProgressSnapshot p = runState.progress;
@@ -1280,7 +1349,7 @@ public final class DiskView {
 				Platform.runLater(() -> {
 					if (runState != activeScanState)
 						return;
-					scanning = false;
+					setScanning(false);
 					liveTicker.stop();
 					stopStrategyPulse();
 					ProgressSnapshot p = runState.progress;
@@ -1564,6 +1633,8 @@ public final class DiskView {
 	 * / cell isn't drawn) and triggers a redraw so the layout re-flows immediately.
 	 */
 	private void toggleHideFreeSpace() {
+		if (!target.volumeRoot())
+			return;
 		if (currentVisualization == sunburst) {
 			// Compute old layout before the flag flips, new layout after, then animate between them.
 			double w = canvas.getWidth(), h = canvas.getHeight();

@@ -100,6 +100,27 @@ class DiskViewTrashTest {
 	}
 
 	@Test
+	void deleteKeyTogglesAnEntireSelectionWithoutUnstagingUnselectedRows() throws Exception {
+		Files.createFile(tempDir.resolve("a"));
+		Files.createFile(tempDir.resolve("b"));
+		Files.createFile(tempDir.resolve("c"));
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir, Capabilities.Trash.NOOP)) {
+				f.select("a", "c");
+				f.view.handleDeleteKey();
+				f.select("a", "b");
+				f.view.handleDeleteKey();
+				assertEquals(3, f.view.stagingTray().items().size());
+				f.view.handleDeleteKey();
+				assertEquals(1, f.view.stagingTray().items().size());
+				assertTrue(f.view.stagingTray().isStaged(tempDir.resolve("c")));
+				assertFalse(f.view.stagingTray().isStaged(tempDir.resolve("a")));
+			}
+			return null;
+		});
+	}
+
+	@Test
 	void trashModeMovesStagedItemsViaTrashProviderAndUpdatesTree() throws Exception {
 		Path trashBin = Files.createDirectory(tempDir.resolve("fake-trash"));
 		Path scanDir = Files.createDirectory(tempDir.resolve("scan"));
@@ -217,7 +238,7 @@ class DiskViewTrashTest {
 
 			onFxThread(() -> {
 				// Apply the successful rows as StagingTray does, without opening its failure alert.
-				f.view.updateAfterDelete(result.deleted());
+				f.view.updateAfterDelete(result);
 				List<StagedItem> staged = f.view.stagingTray().items();
 				staged.removeAll(result.deleted());
 				assertEquals(1, staged.size());
@@ -273,7 +294,7 @@ class DiskViewTrashTest {
 				assertEquals(1, result.failures().size());
 
 				// Apply tree + staging updates without opening the modal failure Alert in headless tests:
-				f.view.updateAfterDelete(result.deleted());
+				f.view.updateAfterDelete(result);
 				staged.removeAll(result.deleted());
 
 				assertFalse(Files.exists(okFile));

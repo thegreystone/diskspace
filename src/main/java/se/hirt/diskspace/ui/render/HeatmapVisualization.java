@@ -581,7 +581,7 @@ public final class HeatmapVisualization implements Visualization {
 			items.add(new TreemapItem(child, child.totalBytes(), colors.colorFor(child), false, false));
 		}
 		Volume target = ctx.target();
-		if (viewRoot == ctx.scanRoot() && target.totalBytes() > 0) {
+		if (target.volumeRoot() && viewRoot == ctx.scanRoot() && target.totalBytes() > 0) {
 			long unaccounted = Math.max(0L, target.usedBytes() - viewRoot.totalBytes());
 			if (unaccounted > 0) {
 				items.add(new TreemapItem(null, unaccounted, host.scheme().surface().brighter(), true, false));

@@ -57,8 +57,12 @@ import se.hirt.diskspace.ui.DeleteWorker.DeleteResult;
 import se.hirt.diskspace.ui.DeleteWorker.StagedItem;
 import se.hirt.diskspace.ui.theme.ColorScheme;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -73,7 +77,9 @@ final class StagingTray {
 
 	private final Capabilities.Trash trash;
 	private final Supplier<ColorScheme> scheme;
-	private final Consumer<List<StagedItem>> onItemsDeleted;
+	private final BooleanSupplier usesPhysicalSize;
+	private final Consumer<DeleteResult> onItemsDeleted;
+	private final Set<Path> stagedPaths = new HashSet<>();
 
 	private final TableView<StagedItem> stagingTable = new TableView<>();
 	private final ObservableList<StagedItem> stagedItems = FXCollections.observableArrayList();
@@ -83,15 +89,26 @@ final class StagingTray {
 	private Button deleteStagedButton;
 	private boolean shiftHeldOnDeletePress;
 	private volatile boolean deleting;
+	private boolean scanning;
 
 	StagingTray(
 			Capabilities.Trash trash,
 			Supplier<ColorScheme> scheme,
 			List<Runnable> styleRefreshers,
-			Consumer<List<StagedItem>> onItemsDeleted) {
+			BooleanSupplier usesPhysicalSize,
+			Consumer<DeleteResult> onItemsDeleted) {
 		this.trash = trash != null ? trash : Capabilities.Trash.NOOP;
 		this.scheme = scheme;
+		this.usesPhysicalSize = usesPhysicalSize;
 		this.onItemsDeleted = onItemsDeleted;
+		stagedItems.addListener((javafx.collections.ListChangeListener<StagedItem>) change -> {
+			while (change.next()) {
+				for (StagedItem item : change.getRemoved())
+					stagedPaths.remove(item.path());
+				for (StagedItem item : change.getAddedSubList())
+					stagedPaths.add(item.path());
+			}
+		});
 		configureStagingTable(styleRefreshers);
 		this.stagingPane = buildStagingPane(styleRefreshers);
 	}
@@ -128,6 +145,15 @@ final class StagingTray {
 		return deleting;
 	}
 
+	// The scanner records charges and builds file sectors in separate steps. Keep staging available
+	// throughout the scan, but never start a deletion against a tree still being populated.
+	void setScanning(boolean scanning) {
+		this.scanning = scanning;
+		deleteStagedButton.setDisable(scanning || deleting);
+		if (!deleting && !stagedItems.isEmpty())
+			updateFooter();
+	}
+
 	boolean isEmpty() {
 		return stagedItems.isEmpty();
 	}
@@ -156,8 +182,26 @@ final class StagingTray {
 		return false;
 	}
 
+	boolean isStaged(Path path) {
+		return stagedPaths.contains(path);
+	}
+
+	void toggle(List<StagedItem> selection) {
+		if (deleting || selection.isEmpty())
+			return;
+		Set<Path> paths = new HashSet<>();
+		for (StagedItem item : selection) {
+			if (item != null && item.path() != null)
+				paths.add(item.path());
+		}
+		if (stagedPaths.containsAll(paths))
+			stagedItems.removeIf(item -> paths.contains(item.path()));
+		else
+			selection.forEach(this::stage);
+	}
+
 	void stage(StagedItem candidate) {
-		if (candidate == null || candidate.path() == null)
+		if (deleting || candidate == null || candidate.path() == null)
 			return;
 		// If an ancestor is already staged, the candidate is already covered.
 		for (StagedItem existing : stagedItems) {
@@ -176,7 +220,8 @@ final class StagingTray {
 		long total = 0;
 		for (StagedItem si : stagedItems)
 			total += si.currentSize();
-		stagingFooterLabel.setText(stagedItems.size() + " items · " + SizeFormat.format(total));
+		stagingFooterLabel.setText(stagedItems.size() + " items · " + SizeFormat.format(total)
+				+ (scanning ? " · Waiting for scan to finish" : ""));
 	}
 
 	void refreshLive() {
@@ -191,8 +236,9 @@ final class StagingTray {
 	}
 
 	void confirmAndDelete(boolean forcePermanent) {
-		if (stagedItems.isEmpty() || deleting)
+		if (stagedItems.isEmpty() || deleting || scanning)
 			return;
+		List<StagedItem> batch = List.copyOf(stagedItems);
 		boolean useTrash = !forcePermanent && canMoveToTrash();
 		String trashLabel = trashName();
 		long total = 0;
@@ -222,14 +268,15 @@ final class StagingTray {
 		alert.getButtonTypes().setAll(go, ButtonType.CANCEL);
 
 		var result = alert.showAndWait();
-		if (result.isEmpty() || result.get() != go)
+		// showAndWait runs a nested event loop. Only act on the batch that was confirmed.
+		if (result.isEmpty() || result.get() != go || scanning || deleting || !batch.equals(stagedItems))
 			return;
 
-		performDelete(stagedItems, useTrash);
+		performDelete(batch, useTrash);
 	}
 
-	private void performDelete(List<StagedItem> items, boolean useTrash) {
-		List<StagedItem> batch = List.copyOf(items);
+	private void performDelete(List<StagedItem> batch, boolean useTrash) {
+		boolean physical = usesPhysicalSize.getAsBoolean();
 		deleting = true;
 		cancelStagingButton.setDisable(true);
 		deleteStagedButton.setDisable(true);
@@ -239,7 +286,7 @@ final class StagingTray {
 				: "Deleting " + batch.size() + " " + noun + "…");
 
 		Thread t = new Thread(() -> {
-			DeleteResult r = executeBatch(batch, useTrash);
+			DeleteResult r = DeleteWorker.executeBatch(batch, useTrash, trash, physical);
 			Platform.runLater(() -> onDeleteComplete(r, useTrash));
 		}, "DiskSpace-delete");
 		t.setDaemon(true);
@@ -247,17 +294,17 @@ final class StagingTray {
 	}
 
 	DeleteResult executeBatch(List<StagedItem> items, boolean useTrash) {
-		return DeleteWorker.executeBatch(items, useTrash, trash);
+		return DeleteWorker.executeBatch(items, useTrash, trash, usesPhysicalSize.getAsBoolean());
 	}
 
 	void onDeleteComplete(DeleteResult result, boolean usedTrash) {
 		deleting = false;
 		cancelStagingButton.setDisable(false);
-		deleteStagedButton.setDisable(false);
+		deleteStagedButton.setDisable(scanning);
 
 		// Apply the deltas to the in-memory tree for items that were actually removed, and keep any failed items in
 		// the staging tray so the user can retry or permanently delete them without hunting for them again.
-		onItemsDeleted.accept(result.deleted());
+		onItemsDeleted.accept(result);
 		stagedItems.removeAll(result.deleted());
 		if (!stagedItems.isEmpty()) {
 			updateFooter();

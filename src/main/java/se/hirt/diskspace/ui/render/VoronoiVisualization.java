@@ -95,8 +95,7 @@ public final class VoronoiVisualization implements Visualization {
 	/** Layout cache invalidation keys. */
 	private DirectoryNode lastViewRoot;
 	private double lastW, lastH;
-	private long lastTotalBytes;
-	private boolean lastHideFreeSpace;
+	private List<TreemapItem> lastItems = List.of();
 
 	// ---- animation state ------------------------------------------------
 
@@ -130,6 +129,18 @@ public final class VoronoiVisualization implements Visualization {
 	public void shutdown() {
 		animTimer.stop();
 		animating = false;
+	}
+
+	@Override
+	public void layoutWillChange() {
+		animTimer.stop();
+		animating = false;
+		animOldCells = List.of();
+		animNewCells = null;
+		animDrillNode = null;
+		lastViewRoot = null;
+		lastItems = List.of();
+		cellHits = List.of();
 	}
 
 	@Override
@@ -235,20 +246,19 @@ public final class VoronoiVisualization implements Visualization {
 		for (TreemapItem it : items)
 			totalBytes += Math.max(0, it.bytes());
 		if (items.isEmpty() || totalBytes <= 0) {
+			layoutWillChange();
 			drawCenterText(g, w / 2.0, cy, ctx.scanning() ? "Scanning…" : "Empty");
 			return;
 		}
 
-		// Key the cache on the sum of individual item bytes, not the root total.
-		// viewRoot.totalBytes() stays constant when dedup or streaming redistributes bytes
-		// across children; itemsBytesSum catches those per-item changes.
-		if (viewRoot != lastViewRoot || w != lastW || h != lastH || totalBytes != lastTotalBytes || ctx.hideFreeSpace() != lastHideFreeSpace) {
+		// Scanned + Other + Free can stay constant when an entire child disappears.
+		if (viewRoot != lastViewRoot || w != lastW || h != lastH || !items.equals(lastItems)) {
+			animNewCells = null;
 			cellHits = computeLayout(items, cx, cy, radius, totalBytes);
 			lastViewRoot = viewRoot;
 			lastW = w;
 			lastH = h;
-			lastTotalBytes = totalBytes;
-			lastHideFreeSpace = ctx.hideFreeSpace();
+			lastItems = items;
 		}
 
 		g.setStroke(host.scheme().background().brighter());
@@ -297,8 +307,7 @@ public final class VoronoiVisualization implements Visualization {
 			lastViewRoot = viewRoot;
 			lastW = w;
 			lastH = h;
-			lastTotalBytes = totalBytes;
-			lastHideFreeSpace = ctx.hideFreeSpace();
+			lastItems = items;
 		}
 
 		double elapsed = System.nanoTime() - animStartNanos;
@@ -569,7 +578,8 @@ public final class VoronoiVisualization implements Visualization {
 		// Cap top-level cell count before handing to the O(n²) weighted Voronoi: extras roll up into a
 		// single "Smaller" cell carrying the summed bytes. Without this, drilling into a folder with ~50k
 		// direct children stalls the UI thread for minutes (see JFR profile diskspace-fixed.jfr).
-		items = aggregateSmaller(items, TOP_LEVEL_MAX_SITES);
+		// Sorting and aggregation must leave the cached input in tree order.
+		items = aggregateSmaller(new ArrayList<>(items), TOP_LEVEL_MAX_SITES);
 		items.sort((a, b) -> Long.compare(b.bytes(), a.bytes()));
 		double[] weights = new double[items.size()];
 		for (int i = 0; i < items.size(); i++)
@@ -788,13 +798,12 @@ public final class VoronoiVisualization implements Visualization {
 
 	private List<TreemapItem> buildTopLevelTreemapItems(RenderContext ctx) {
 		DirectoryNode viewRoot = ctx.viewRoot();
-		NodeColorResolver colors = host.colors();
 		List<TreemapItem> items = new ArrayList<>();
 		for (DirectoryNode child : viewRoot.children()) {
 			if (child.totalBytes() > 0)
 				items.add(new TreemapItem(child, child.totalBytes(), false, false));
 		}
-		if (viewRoot == ctx.scanRoot() && ctx.target().totalBytes() > 0) {
+		if (ctx.target().volumeRoot() && viewRoot == ctx.scanRoot() && ctx.target().totalBytes() > 0) {
 			long unaccounted = Math.max(0L, ctx.target().usedBytes() - viewRoot.totalBytes());
 			if (unaccounted > 0)
 				items.add(new TreemapItem(null, unaccounted, true, false));

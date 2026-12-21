@@ -32,6 +32,7 @@ import se.hirt.diskspace.model.DirectoryNode;
 import se.hirt.diskspace.model.MountTable;
 import se.hirt.diskspace.platform.Capabilities;
 import se.hirt.diskspace.platform.Capabilities.FileInspector;
+import se.hirt.diskspace.platform.Capabilities.FileInspector.ListedFile;
 
 import java.io.File;
 import java.io.IOException;
@@ -45,6 +46,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.logging.Level;
@@ -83,10 +85,11 @@ final class DeleteWorker {
 		}
 	}
 
-	record DeleteResult(List<StagedItem> deleted, List<String> failures) {
+	record DeleteResult(List<StagedItem> deleted, List<String> failures, Map<DirectoryNode, DeleteAccounting.Delta> files) {
 		DeleteResult {
 			deleted = List.copyOf(deleted);
 			failures = List.copyOf(failures);
+			files = Map.copyOf(files);
 		}
 
 		int succeeded() {
@@ -106,8 +109,13 @@ final class DeleteWorker {
 	}
 
 	static DeleteResult executeBatch(List<StagedItem> items, boolean useTrash, Capabilities.Trash trash) {
+		return executeBatch(items, useTrash, trash, false);
+	}
+
+	static DeleteResult executeBatch(List<StagedItem> items, boolean useTrash, Capabilities.Trash trash,
+			boolean physical) {
 		return executeBatch(items, useTrash, trash, Capabilities.FILE_INSPECTOR, MountTable::activeMountPoints,
-				WINDOWS_PATH_RULES);
+				WINDOWS_PATH_RULES, physical);
 	}
 
 	static DeleteResult executeBatch(
@@ -122,6 +130,13 @@ final class DeleteWorker {
 			FileInspector inspector,
 			Mounts mounts,
 			boolean windowsPathRules) {
+		return executeBatch(items, useTrash, trash, inspector, mounts, windowsPathRules, false);
+	}
+
+	static DeleteResult executeBatch(
+			List<StagedItem> items, boolean useTrash, Capabilities.Trash trash, FileInspector inspector,
+			Mounts mounts, boolean windowsPathRules, boolean physical) {
+		DeleteAccounting accounting = new DeleteAccounting(inspector, physical);
 		List<StagedItem> deleted = new ArrayList<>();
 		List<String> failures = new ArrayList<>();
 		Set<Path> mountPoints = Set.of();
@@ -134,7 +149,7 @@ final class DeleteWorker {
 				LOG.log(Level.WARNING, "Aborting permanent delete batch: failed to verify active mount points", e);
 				for (StagedItem item : items)
 					failures.add(item.displayPath() + ": cannot verify mount points (" + e.getClass().getSimpleName() + ")");
-				return new DeleteResult(deleted, failures);
+				return new DeleteResult(deleted, failures, Map.of());
 			}
 		}
 		for (StagedItem si : items) {
@@ -155,17 +170,20 @@ final class DeleteWorker {
 					failures.add(si.displayPath() + ": no longer exists");
 					continue;
 				}
+				ListedFile probe;
 				if (useTrash) {
+					probe = accounting.beforeTrash(si);
 					trash.moveToTrash(raw);
 				} else {
-					deleteRecursive(si, inspector, mounts, mountPoints, windowsPathRules);
+					probe = deleteRecursive(si, inspector, mounts, mountPoints, windowsPathRules, accounting);
 				}
 				deleted.add(si);
+				accounting.removed(si, probe, useTrash);
 			} catch (Throwable ex) {
 				failures.add(si.displayPath() + ": " + formatFailureReason(ex));
 			}
 		}
-		return new DeleteResult(deleted, failures);
+		return new DeleteResult(deleted, failures, accounting.finish());
 	}
 
 	/**
@@ -226,12 +244,13 @@ final class DeleteWorker {
 		return Files.readAttributes(entry, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
 	}
 
-	private static void deleteRecursive(
+	private static ListedFile deleteRecursive(
 			StagedItem item,
 			FileInspector inspector,
 			Mounts mounts,
 			Set<Path> mountPoints,
-			boolean windowsPathRules) throws IOException {
+			boolean windowsPathRules,
+			DeleteAccounting accounting) throws IOException {
 		Path path = item.path().toAbsolutePath();
 		if (path.getParent() == null
 				|| hasAmbiguousSegment(item.path(), windowsPathRules)
@@ -250,7 +269,7 @@ final class DeleteWorker {
 		// A selected mount would always match its own device and store. Anchor the whole walk one level up.
 		PermanentDelete walk = new PermanentDelete(root, Files.getFileStore(parent), mounts.deviceOf(parent),
 				mountPoints, inspector, windowsPathRules);
-		walk.delete(root, attrs, item.isDirectory());
+		return walk.delete(root, attrs, item.isDirectory(), item.parentNode() == null ? null : accounting);
 	}
 
 	private record PermanentDelete(
@@ -266,7 +285,9 @@ final class DeleteWorker {
 			return new IOException(entry.equals(root) ? reason : reason + " at " + entry);
 		}
 
-		void delete(Path entry, BasicFileAttributes attrs, boolean allowDirectory) throws IOException {
+		ListedFile delete(Path entry, BasicFileAttributes attrs, boolean allowDirectory, DeleteAccounting accounting)
+				throws IOException {
+			ListedFile probe = null;
 			switch (inspector.classifyForPermanentDelete(root, parentStore, parentDev, mountPoints, entry, attrs)) {
 			case MOUNT_BOUNDARY -> throw refused(entry, "Refusing to cross a mount point");
 			case UNKNOWN_BOUNDARY -> throw refused(entry, "Cannot verify filesystem boundary");
@@ -276,10 +297,15 @@ final class DeleteWorker {
 					if (!allowDirectory)
 						throw refused(entry, "Staged file became a directory");
 					deleteChildren(entry, attrs);
+				} else if (!allowDirectory && accounting != null) {
+					// Probe after classification, immediately before unlink. Removing a previous hardlink
+					// in the same batch can make this the last link.
+					probe = accounting.inspectForUnlink(entry, attrs);
 				}
 				unlink(entry);
 			}
 			}
+			return probe;
 		}
 
 		private void unlink(Path entry) throws IOException {
@@ -315,7 +341,7 @@ final class DeleteWorker {
 						} catch (NoSuchFileException vanished) {
 							continue;
 						}
-						delete(child, childAttrs, true);
+						delete(child, childAttrs, true, null);
 					} catch (IOException ex) {
 						// Keep processing siblings, but never remove an enclosing directory after a refusal.
 						// The staging tray counts failures per staged item, so retain the first affected path.

@@ -28,6 +28,8 @@
  */
 package se.hirt.diskspace.ui;
 
+import javafx.application.Platform;
+import javafx.scene.control.Label;
 import javafx.scene.control.TablePosition;
 import javafx.scene.control.TableView;
 import javafx.scene.input.KeyCode;
@@ -38,7 +40,10 @@ import org.junit.jupiter.api.io.TempDir;
 import se.hirt.diskspace.model.DirectoryNode;
 import se.hirt.diskspace.model.StorageProfile;
 import se.hirt.diskspace.model.Volume;
+import se.hirt.diskspace.platform.Capabilities;
 import se.hirt.diskspace.scan.Scanner;
+import se.hirt.diskspace.ui.DeleteWorker.DeleteResult;
+import se.hirt.diskspace.ui.DeleteWorker.StagedItem;
 import se.hirt.diskspace.ui.DirectoryFileLoader.Entry;
 import se.hirt.diskspace.ui.PathActions.PathTarget;
 import se.hirt.diskspace.ui.theme.ColorScheme;
@@ -47,9 +52,12 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -183,8 +191,124 @@ class DiskViewTableTest {
 	}
 
 	@Test
+	void liveScanAllowsStagingButBlocksTrashAndPermanentUntilSectorsAreReady() throws Exception {
+		Volume volume = new Volume("Test", "test", tempDir, 0, 0, 0, "test", StorageProfile.UNKNOWN, false);
+		Path x = Files.createFile(tempDir.resolve("x"));
+		ScriptedScanner scanner = new ScriptedScanner();
+		DiskView view = onFxThread(() -> {
+			DiskView v = new DiskView(volume, ColorScheme.DARK, scanner, new Capabilities.Trash() {
+				@Override
+				public boolean isAvailable() {
+					return true;
+				}
+			});
+			v.startScan();
+			return v;
+		});
+		try {
+			DirectoryNode root = scanner.liveRoot;
+			root.addFile(100_000_000);
+			root.addSmallerFileBytes(100_000_000);
+			root.addFile(600_000_000);
+			StagedItem item = new StagedItem(false, x, 100_000_000, null, root);
+			onFxThread(() -> {
+				StagingTray tray = view.stagingTray();
+				tray.stage(item);
+				assertTrue(tray.deleteButton().isDisabled());
+				tray.confirmAndDelete(false);
+				tray.confirmAndDelete(true);
+				assertEquals(List.of(item), tray.items());
+				assertFalse(tray.isDeleting());
+				assertTrue(Files.exists(x));
+				return null;
+			});
+			root.addSmallerFileBytes(600_000_000);
+			scanner.listener.onComplete(root);
+			onFxThread(() -> {
+				StagingTray tray = view.stagingTray();
+				assertFalse(tray.deleteButton().isDisabled());
+				assertEquals(List.of(item), tray.items());
+				var delta = new DeleteAccounting.Delta(Set.of("x"), 100_000_000, 1, false);
+				tray.onDeleteComplete(new DeleteResult(List.of(item), List.of(), Map.of(root, delta)), false);
+				assertEquals(600_000_000, root.ownBytes());
+				assertEquals(600_000_000, root.smallerFilesBytes());
+				assertEquals(1, root.totalFileCount());
+				assertTrue(root.children().isEmpty());
+				return null;
+			});
+		} finally {
+			onFxThread(() -> {
+				view.shutdown();
+				return null;
+			});
+		}
+	}
+
+	@Test
+	void rescanReplacesDelayedPostDeleteQueryAndClearsApproximateTotals() throws Exception {
+		Volume initial = new Volume("Test", "test", tempDir, 1000, 100, 900, "test", StorageProfile.UNKNOWN);
+		Volume fresh = new Volume("Test", "test", tempDir, 1000, 800, 200, "test", StorageProfile.UNKNOWN);
+		CountDownLatch delayed = new CountDownLatch(1);
+		CountDownLatch release = new CountDownLatch(1);
+		CountDownLatch restarted = new CountDownLatch(1);
+		AtomicReference<Thread> oldQuery = new AtomicReference<>();
+		ScriptedScanner scanner = new ScriptedScanner();
+		DiskView view = onFxThread(() -> new DiskView(initial, ColorScheme.DARK, () -> {
+			restarted.countDown();
+			return scanner;
+		}, Capabilities.Trash.NOOP, previous -> {
+			assertFalse(Platform.isFxApplicationThread());
+			if (!oldQuery.compareAndSet(null, Thread.currentThread()))
+				return fresh;
+			delayed.countDown();
+			try {
+				assertTrue(release.await(10, TimeUnit.SECONDS));
+			} catch (InterruptedException ex) {
+				throw new AssertionError(ex);
+			}
+			return initial;
+		}));
+		try {
+			onFxThread(() -> {
+				DirectoryNode root = new DirectoryNode(null, "Test", tempDir);
+				root.addFile(900);
+				view.setTestTree(root);
+				var item = new StagedItem(false, tempDir.resolve("x"), 700, null, root);
+				var delta = new DeleteAccounting.Delta(Set.of("x"), 700, 0, true);
+				view.updateAfterDelete(new DeleteResult(List.of(item), List.of(), Map.of(root, delta)));
+				Label info = (Label) view.contentsPane().headerBar().getRight();
+				assertTrue(info.getText().contains("Approximate"));
+				return null;
+			});
+			assertTrue(delayed.await(10, TimeUnit.SECONDS));
+			onFxThread(() -> {
+				view.rescan();
+				return null;
+			});
+			assertTrue(restarted.await(10, TimeUnit.SECONDS));
+			assertSame(fresh, onFxThread(view::displayVolume));
+			release.countDown();
+			oldQuery.get().join(10_000);
+			assertFalse(oldQuery.get().isAlive());
+			onFxThread(() -> {
+				assertSame(scanner.liveRoot, view.scanRoot());
+				assertSame(fresh, view.displayVolume());
+				Label info = (Label) view.contentsPane().headerBar().getRight();
+				assertFalse(info.getText().contains("Approximate"));
+				return null;
+			});
+		} finally {
+			release.countDown();
+			onFxThread(() -> {
+				view.shutdown();
+				return null;
+			});
+		}
+	}
+
+	@Test
 	void rescanCreatesFreshScannerAndRejectsLateCallbacksFromSupersededScan() throws Exception {
-		Volume volume = new Volume("Test", "test", tempDir, 1000, 900, 100, "test", StorageProfile.UNKNOWN);
+		Volume volume = new Volume("Test", "test", tempDir, 1000, 900, 100, "test", StorageProfile.UNKNOWN, false);
 		List<ScriptedScanner> created = new ArrayList<>();
 
 		DiskView view = onFxThread(() -> {
@@ -287,8 +411,12 @@ class DiskViewTableTest {
 			// Add another file on disk and trigger R-key rescan through dispatchTopLevelKey:
 			Files.write(scanDir.resolve("second.bin"), new byte[275]);
 			onFxThread(() -> {
+				view.contentsPane().table().getSelectionModel().selectFirst();
+				view.handleDeleteKey();
+				assertEquals(1, view.stagingTray().items().size());
 				view.dispatchTopLevelKey(new KeyEvent(
 						KeyEvent.KEY_PRESSED, "r", "R", KeyCode.R, false, false, false, false));
+				assertTrue(view.stagingTray().isEmpty(), "A rescan must drop references into the previous tree");
 				return null;
 			});
 
@@ -305,7 +433,7 @@ class DiskViewTableTest {
 
 	@Test
 	void queuedFxTerminalCallbackAndConcurrentProgressFromOldScanNeverClobberRescan() throws Exception {
-		Volume volume = new Volume("Test", "test", tempDir, 1000, 900, 100, "test", StorageProfile.UNKNOWN);
+		Volume volume = new Volume("Test", "test", tempDir, 1000, 900, 100, "test", StorageProfile.UNKNOWN, false);
 		List<ScriptedScanner> created = new ArrayList<>();
 
 		DiskView view = onFxThread(() -> {

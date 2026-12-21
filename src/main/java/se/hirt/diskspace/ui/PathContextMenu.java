@@ -60,6 +60,8 @@ final class PathContextMenu {
 
 		void toggleFreeSpace();
 
+		boolean volumeRoot();
+
 		void toggleAbout();
 
 		boolean isDeleting();
@@ -121,6 +123,7 @@ final class PathContextMenu {
 	};
 
 	PathContextMenu(ViewCallbacks callbacks) {
+		toggleFreeSpaceItem.setVisible(callbacks.volumeRoot());
 		headerItem.setDisable(true);
 		menu.setOnShown(e -> {
 			Scene s = menu.getScene();
