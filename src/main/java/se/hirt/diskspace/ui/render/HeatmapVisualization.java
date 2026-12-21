@@ -106,6 +106,11 @@ public final class HeatmapVisualization implements Visualization {
 		return animating;
 	}
 
+	@Override
+	public void refreshAnimationTarget(double width, double height, RenderContext ctx) {
+		animNewCells = null;
+	}
+
 	/**
 	 * Total rectangles in the most recently rendered treemap across all visible depths. Unlike Voronoi this
 	 * visualization does no LOD aggregation — every visible directory and large file contributes one rectangle — so the
@@ -403,16 +408,16 @@ public final class HeatmapVisualization implements Visualization {
 			int depth, List<LayoutCell> out, RenderContext ctx) {
 		if (items.isEmpty() || w < 1 || h < 1)
 			return;
-		List<TreemapItem> remaining = new ArrayList<>(items);
-		while (!remaining.isEmpty() && w >= 1 && h >= 1) {
+		int cursor = 0;
+		while (cursor < items.size() && w >= 1 && h >= 1) {
 			double shortSide = Math.min(w, h);
 			List<TreemapItem> row = new ArrayList<>();
 			double rowSum = 0, rowMin = Double.POSITIVE_INFINITY, rowMax = 0;
-			while (!remaining.isEmpty()) {
-				TreemapItem next = remaining.get(0);
+			while (cursor < items.size()) {
+				TreemapItem next = items.get(cursor);
 				double nextArea = Math.max(0, next.bytes()) * scale;
 				if (nextArea <= 0) {
-					remaining.remove(0);
+					cursor++;
 					continue;
 				}
 				double trialSum = rowSum + nextArea;
@@ -425,7 +430,7 @@ public final class HeatmapVisualization implements Visualization {
 					rowSum = trialSum;
 					rowMin = trialMin;
 					rowMax = trialMax;
-					remaining.remove(0);
+					cursor++;
 				} else
 					break;
 			}
@@ -577,7 +582,7 @@ public final class HeatmapVisualization implements Visualization {
 		DirectoryNode viewRoot = ctx.viewRoot();
 		NodeColorResolver colors = host.colors();
 		List<TreemapItem> items = new ArrayList<>();
-		for (DirectoryNode child : viewRoot.children()) {
+		for (DirectoryNode child : ctx.childrenOf(viewRoot)) {
 			items.add(new TreemapItem(child, child.totalBytes(), colors.colorFor(child), false, false));
 		}
 		Volume target = ctx.target();
@@ -609,18 +614,18 @@ public final class HeatmapVisualization implements Visualization {
 			double scale, int depth, RenderContext ctx) {
 		if (items.isEmpty() || w < 1 || h < 1)
 			return;
-		List<TreemapItem> remaining = new ArrayList<>(items);
-		while (!remaining.isEmpty() && w >= 1 && h >= 1) {
+		int cursor = 0;
+		while (cursor < items.size() && w >= 1 && h >= 1) {
 			double shortSide = Math.min(w, h);
 			List<TreemapItem> row = new ArrayList<>();
 			double rowSum = 0;
 			double rowMin = Double.POSITIVE_INFINITY;
 			double rowMax = 0;
-			while (!remaining.isEmpty()) {
-				TreemapItem next = remaining.get(0);
+			while (cursor < items.size()) {
+				TreemapItem next = items.get(cursor);
 				double nextArea = Math.max(0, next.bytes()) * scale;
 				if (nextArea <= 0) {
-					remaining.remove(0);
+					cursor++;
 					continue;
 				}
 				double trialSum = rowSum + nextArea;
@@ -634,7 +639,7 @@ public final class HeatmapVisualization implements Visualization {
 					rowSum = trialSum;
 					rowMin = trialMin;
 					rowMax = trialMax;
-					remaining.remove(0);
+					cursor++;
 				} else {
 					break;
 				}

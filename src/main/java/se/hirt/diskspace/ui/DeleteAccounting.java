@@ -138,12 +138,12 @@ final class DeleteAccounting {
 				return;
 			long bytes = changes.exactBytes;
 			int count = changes.exactCount;
-			boolean approximate = changes.approximate;
+			// Only individual probes determine sharing. Bulk listings may label every file
+			// approximate. Even an empty parent cannot rule out a link/clone in another folder.
+			boolean approximate = changes.approximate || changes.sharedCount > 0;
 			if (changes.sharedCount > 0) {
 				Listing after = list(parent);
-				if (after == null) {
-					approximate = true;
-				} else {
+				if (after != null) {
 					// Recycle Bin moves preserve link counts. A duplicate can inherit the charge of a
 					// moved sibling. Never attribute an earlier exact move or a survivor to that sibling.
 					long exactSinceListing = bytes - changes.exactAtListing;
@@ -151,15 +151,12 @@ final class DeleteAccounting {
 					long room = Math.max(0L, parent.ownBytes() - after.bytes) - bytes;
 					long shared = Math.max(0L, Math.min(changes.sharedBytes, Math.min(drop, room)));
 					bytes += shared;
+					// The listing counts names, the scanner may count IDs. A zero-byte survivor
+					// can also be a real empty file. Keep the lower bound on removals.
 					int remaining = Math.max(0, parent.directFileCount() - count - after.count);
 					if (shared > 0 || after.count == 0 || changes.sharedBytes == 0)
 						count += Math.min(changes.sharedCount, Math.min(remaining,
 								Math.max(0, changes.before.count - after.count)));
-					// Listings count names. The scanner may count file IDs instead. A zero-byte
-					// survivor can be a duplicate OR an independent empty file. Keep the lower
-					// bound on removals and signal uncertainty until the next scan.
-					if (after.count > 0 || count != parent.directFileCount())
-						approximate = true;
 				}
 			}
 			result.put(parent, new Delta(changes.names, bytes, count, approximate));

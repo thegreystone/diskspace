@@ -143,7 +143,24 @@ class DeleteAccountingTest {
 				Files.move(path, temp.resolve(path.getFileName()));
 			}
 		}, inspector, Set::of, false, true);
-		assertEquals(new DeleteAccounting.Delta(Set.of("b"), 4096, 1, false), second.files().get(parent));
+		// Even when this folder is now empty, the shared probe may refer to a different folder.
+		assertEquals(new DeleteAccounting.Delta(Set.of("b"), 4096, 1, true), second.files().get(parent));
+	}
+
+	@Test
+	void exactSingleFileTrashDoesNotInheritUncertaintyFromBulkListing() throws IOException {
+		StagedItem item = file("single");
+		parent.addFile(4096);
+		DeleteAccounting accounting = new DeleteAccounting(new Inspector() {
+			@Override
+			public ListedFile inspectFile(Path path, boolean physical) {
+				assertTrue(physical);
+				return new ListedFile("single", 4096, PHYSICAL_EXACT);
+			}
+		}, true);
+		// The base inspector fails the test if a bulk listing is attempted.
+		accounting.removed(item, accounting.beforeTrash(item), true);
+		assertEquals(new DeleteAccounting.Delta(Set.of("single"), 4096, 1, false), accounting.finish().get(parent));
 	}
 
 	@Test

@@ -33,6 +33,7 @@ import javafx.animation.KeyValue;
 import javafx.animation.Timeline;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
+import javafx.collections.ListChangeListener;
 import javafx.collections.ObservableList;
 import javafx.geometry.Pos;
 import javafx.scene.Cursor;
@@ -74,6 +75,8 @@ import static se.hirt.diskspace.ui.PathActions.css;
 final class ContentsTablePane {
 
 	interface Callbacks {
+		void filesLoaded();
+
 		Color nodeColor(DirectoryNode node);
 
 		boolean isStaged(Entry entry);
@@ -112,6 +115,9 @@ final class ContentsTablePane {
 	private Path currentHeaderPath;
 	/** Root whose rows are currently displayed; selection is only preserved within this directory. */
 	private DirectoryNode displayedTableRoot;
+	/** A delete elsewhere can restart this folder's listing while Select All is waiting. */
+	private DirectoryNode selectAllRoot;
+	private boolean emptySelectAll;
 
 	ContentsTablePane(
 			String initialDisplayName,
@@ -124,6 +130,7 @@ final class ContentsTablePane {
 
 		configureTable(styleRefreshers, pathContextMenu);
 		table.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
+		selectedItems().addListener((ListChangeListener<Entry>) change -> cancelSelectAll());
 
 		rightHeader = new Label("  " + initialDisplayName);
 		styleRefreshers.add(() -> rightHeader.setStyle(
@@ -189,15 +196,28 @@ final class ContentsTablePane {
 		return fileLoader;
 	}
 
-	void invalidateListedFiles() {
-		fileLoader.invalidate();
+	void selectAll() {
+		if (fileLoader.isLoading()) {
+			// Do not let a partial set of rows (e.g. only the folders) become a delete target.
+			clearSelection();
+			selectAllRoot = displayedTableRoot;
+		} else {
+			table.getSelectionModel().selectAll();
+			emptySelectAll = tableItems.isEmpty();
+		}
 	}
 
-	void selectAll() {
-		table.getSelectionModel().selectAll();
+	boolean canStageCurrentFolder() {
+		return !fileLoader.isLoading() && !fileLoader.failed() && !emptySelectAll;
+	}
+
+	private void cancelSelectAll() {
+		selectAllRoot = null;
+		emptySelectAll = false;
 	}
 
 	void clearSelection() {
+		cancelSelectAll();
 		table.getSelectionModel().clearSelection();
 		table.getFocusModel().focus(-1);
 		table.getProperties().remove(TableSelectionKeeper.FX_ANCHOR_KEY);
@@ -214,7 +234,8 @@ final class ContentsTablePane {
 		table.refresh();
 	}
 
-	void refresh(DirectoryNode viewRoot, DirectoryNode scanRoot, DirectoryNode hiddenNode, long lastPermDeniedCount) {
+	void refresh(DirectoryNode viewRoot, DirectoryNode scanRoot, DirectoryNode hiddenNode, long lastPermDeniedCount,
+			boolean physical) {
 		if (viewRoot == null) {
 			tableItems.clear();
 			clearSelection();
@@ -226,10 +247,16 @@ final class ContentsTablePane {
 			rightHeader.setCursor(Cursor.DEFAULT);
 			return;
 		}
+		List<Entry> currentFiles = fileLoader.filesFor(viewRoot, physical, callbacks::filesLoaded);
+		boolean selectOnArrival = displayedTableRoot == viewRoot && selectAllRoot == viewRoot;
 		// Synthetic Hidden nodes have no on-disk path; show the name instead and skip the
 		// file count (it's always 0 for synthetic).
 		String headerLeft = viewRoot.path() != null ? viewRoot.path().toString() : viewRoot.name();
 		String headerRight = viewRoot.path() != null ? "   " + viewRoot.totalFileCount() + " files" : "";
+		if (fileLoader.isLoading())
+			headerRight += "   ·   Loading files…";
+		else if (fileLoader.failed())
+			headerRight += "   ·   Could not list files";
 		if (viewRoot.totalsApproximate())
 			headerRight += "   ·   Approximate totals — rescan to update";
 		// Inaccessible count is a scan-level concept; surface it only at the scan root
@@ -242,44 +269,28 @@ final class ContentsTablePane {
 		currentHeaderPath = viewRoot.path();
 		rightHeader.setCursor(currentHeaderPath != null ? Cursor.HAND : Cursor.DEFAULT);
 
-		// Re-list immediate files only when the viewRoot itself changes; files of a fixed
-		// directory don't move during a scan.
-		List<Entry> currentFiles = fileLoader.filesFor(viewRoot);
-
-		// Combine current child directories with the cached file list, sort by size desc.
-		// Synthetic file-sector nodes (large files ≥ 1 GB, "Smaller files" aggregate) are skipped:
-		// they exist solely to give the sunburst / heatmap / Voronoi visualizations grey leaves
-		// for big files, but listFiles(viewRoot.path()) already returns those same files
-		// as real file rows. Including them here would double-represent every large file in the
-		// table — and worse, the delete-completion path treats any directory-style row as a real
-		// directory, so staging a synthetic node would route through parent.removeChild (which
-		// adjusts file counts) instead of parent.removeDeletedFiles, leaving the actual file row stale
-		// in the table.
-		List<Entry> entries = new ArrayList<>(viewRoot.children().size() + currentFiles.size());
-		for (DirectoryNode c : viewRoot.children()) {
+		// Synthetic sectors are for rendering only. File rows always come from the listing.
+		List<DirectoryNode> children = viewRoot.children();
+		List<Entry> entries = new ArrayList<>(children.size() + currentFiles.size());
+		for (DirectoryNode c : children) {
 			if (c.isFileSector())
 				continue;
 			entries.add(Entry.forDir(c));
 		}
-		entries.addAll(currentFiles);
-
-		// Folders first (sorted by size desc with Hidden pinned last), then files
-		// (sorted by size desc). Snapshot sizes so the comparator stays consistent
-		// under the parallel scanner's concurrent writers — currentSize() reads
+		// The worker already sorted all files. Snapshot directory sizes so the comparator
+		// stays consistent under the parallel scanner's concurrent writers — currentSize() reads
 		// totalBytes() on directory entries, which can drift mid-sort.
 		IdentityHashMap<Entry, Long> entrySizes = new IdentityHashMap<>(entries.size());
 		for (Entry e : entries)
 			entrySizes.put(e, e.currentSize());
 		entries.sort((a, b) -> {
-			int byKind = Boolean.compare(b.isDirectory(), a.isDirectory());
-			if (byKind != 0)
-				return byKind;
 			boolean aHidden = (a.dirNode() == hiddenNode);
 			boolean bHidden = (b.dirNode() == hiddenNode);
 			if (aHidden != bHidden)
 				return aHidden ? 1 : -1;
 			return Long.compare(entrySizes.get(b), entrySizes.get(a));
 		});
+		entries.addAll(currentFiles);
 
 		if (viewRoot != displayedTableRoot) {
 			// File names only identify rows within one directory. Navigation must also
@@ -296,6 +307,17 @@ final class ContentsTablePane {
 			// parallel scanner: a node finishing between the liveTicker stopping and
 			// onComplete running would otherwise stay rendered as "<scanning>" forever.
 			table.refresh();
+		}
+		// Selection changes outside this refresh cancel the request via the listener. A live tick
+		// can itself replace the table's rows, so restore the intent only for the same folder.
+		if (selectOnArrival) {
+			if (fileLoader.isLoading()) {
+				selectAllRoot = viewRoot;
+			} else {
+				cancelSelectAll();
+				if (!fileLoader.failed())
+					selectAll();
+			}
 		}
 	}
 
@@ -536,7 +558,7 @@ final class ContentsTablePane {
 				if (ea.dirNode() != eb.dirNode())
 					return false;
 			} else {
-				if (!ea.name().equals(eb.name()))
+				if (ea.staticSize() != eb.staticSize() || !ea.name().equals(eb.name()))
 					return false;
 			}
 		}

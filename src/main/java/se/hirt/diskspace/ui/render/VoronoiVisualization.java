@@ -148,6 +148,11 @@ public final class VoronoiVisualization implements Visualization {
 		return animating;
 	}
 
+	@Override
+	public void refreshAnimationTarget(double width, double height, RenderContext ctx) {
+		animNewCells = null;
+	}
+
 	/**
 	 * Total layout sites (top-level cells + all sub-cells) the Voronoi computed for the most recently painted frame,
 	 * post-LOD aggregation. Differs from {@code nodeCount} on the same Render event because the visualizer caps each
@@ -799,7 +804,7 @@ public final class VoronoiVisualization implements Visualization {
 	private List<TreemapItem> buildTopLevelTreemapItems(RenderContext ctx) {
 		DirectoryNode viewRoot = ctx.viewRoot();
 		List<TreemapItem> items = new ArrayList<>();
-		for (DirectoryNode child : viewRoot.children()) {
+		for (DirectoryNode child : ctx.childrenOf(viewRoot)) {
 			if (child.totalBytes() > 0)
 				items.add(new TreemapItem(child, child.totalBytes(), false, false));
 		}
@@ -865,8 +870,8 @@ public final class VoronoiVisualization implements Visualization {
 		}
 	}
 
-	private record TreemapItem(DirectoryNode node, long bytes, boolean unaccounted, boolean freeSpace, boolean smaller,
-	                           int aggregatedChildCount) {
+	record TreemapItem(DirectoryNode node, long bytes, boolean unaccounted, boolean freeSpace, boolean smaller,
+	                   int aggregatedChildCount) {
 		/**
 		 * Convenience constructor for the historical 4-arg shape; defaults {@code smaller} and the aggregate count to
 		 * zero.
@@ -877,25 +882,28 @@ public final class VoronoiVisualization implements Visualization {
 	}
 
 	/**
-	 * Caps a list of treemap items to {@code maxSites} by keeping the (max−1) largest and rolling everything else into
-	 * a single trailing {@code smaller} item carrying the summed bytes and the count of rolled-up siblings. Returns the
-	 * original list unchanged when it already fits. Mutates the input by sorting it descending by bytes — caller
-	 * doesn't reuse it afterwards. Sites that are special (free space, unaccounted) are kept as-is and counted toward
-	 * the cap; aggregation only collapses real children whose individual bytes are too small to be worth a dedicated
-	 * cell.
+	 * Reserve the special sites and a single rollup before choosing the largest real entries.
+	 * A custom limit smaller than those mandatory sites is raised just enough to fit them.
+	 * Sorts the input in place when it exceeds the cap.
 	 */
-	private static List<TreemapItem> aggregateSmaller(List<TreemapItem> items, int maxSites) {
+	static List<TreemapItem> aggregateSmaller(List<TreemapItem> items, int maxSites) {
 		if (items.size() <= maxSites)
 			return items;
 		items.sort((a, b) -> Long.compare(b.bytes(), a.bytes()));
 		List<TreemapItem> kept = new ArrayList<>(maxSites);
+		for (TreemapItem item : items) {
+			if (item.freeSpace() || item.unaccounted())
+				kept.add(item);
+		}
 		long aggregatedBytes = 0;
 		int aggregatedCount = 0;
-		for (int i = 0; i < items.size(); i++) {
-			if (i < maxSites - 1) {
-				kept.add(items.get(i));
+		for (TreemapItem item : items) {
+			if (item.freeSpace() || item.unaccounted())
+				continue;
+			if (kept.size() < maxSites - 1) {
+				kept.add(item);
 			} else {
-				aggregatedBytes += items.get(i).bytes();
+				aggregatedBytes += item.bytes();
 				aggregatedCount++;
 			}
 		}

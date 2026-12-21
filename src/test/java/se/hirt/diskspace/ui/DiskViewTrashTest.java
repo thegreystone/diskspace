@@ -58,6 +58,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static se.hirt.diskspace.ui.FxTestSupport.onFxThread;
 
@@ -161,6 +162,14 @@ class DiskViewTrashTest {
 				assertTrue(Files.exists(keepFile));
 				assertEquals(100L, f.root.totalBytes());
 				assertTrue(staged.isEmpty());
+				assertEquals(List.of("keep.bin"), f.table.getItems().stream().map(Entry::name).toList());
+				var interim = f.view.contentsPane().fileLoader().sectorsFor(f.root);
+				assertEquals(1, interim.size());
+				FxTestSupport.awaitFiles(f.view);
+				var sectors = f.view.contentsPane().fileLoader().sectorsFor(f.root);
+				assertEquals(1, sectors.size());
+				assertSame(interim.getFirst(), sectors.getFirst());
+				assertEquals(keepFile, sectors.getFirst().path());
 			}
 			return null;
 		});
@@ -371,6 +380,7 @@ class DiskViewTrashTest {
 		}
 
 		void select(String... names) {
+			FxTestSupport.awaitFiles(view);
 			table.getSelectionModel().clearSelection();
 			for (String name : names) {
 				int index = -1;

@@ -95,16 +95,14 @@ public final class BlackAndWhiteColoringMode implements ColoringMode {
 		public Color colorFor(DirectoryNode node) {
 			if (node == null || node == scanRoot)
 				return scheme.surface();
+			// File sectors may belong only to the current view. Keep them out of the scan cache.
+			if (node.isFileSector())
+				return node.path() == null ? SMALLER_FILES_ORANGE : LARGE_FILE_RED;
 			Color cached = cache.get(node);
 			if (cached != null)
 				return cached;
 
-			Color computed;
-			if (node.isFileSector()) {
-				computed = "Smaller files".equals(node.name()) ? SMALLER_FILES_ORANGE : LARGE_FILE_RED;
-			} else {
-				computed = grayForDepth(depthFromScanRoot(node));
-			}
+			Color computed = grayForDepth(depthFromScanRoot(node));
 			cache.put(node, computed);
 			return computed;
 		}

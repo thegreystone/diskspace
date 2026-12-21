@@ -136,6 +136,7 @@ class DiskViewTableTest {
 				// The delete-completion path invalidates the file cache without navigating.
 				f.view.invalidateListedFiles();
 				f.view.refreshTable();
+				FxTestSupport.awaitFiles(f.view);
 
 				assertEquals(1, f.table.getSelectionModel().getSelectedItems().size());
 				assertEquals("keep.txt", f.table.getSelectionModel().getSelectedItem().name());
@@ -143,6 +144,169 @@ class DiskViewTableTest {
 				TablePosition<?, ?> anchor = (TablePosition<?, ?>) f.table.getProperties().get(
 						TableSelectionKeeper.FX_ANCHOR_KEY);
 				assertEquals(0, anchor.getRow());
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void selectAllWhileLoadingStagesTheFilesAndNeverTheirFolder() throws Exception {
+		Path folder = Files.createDirectory(tempDir.resolve("sub"));
+		Path a = Files.write(folder.resolve("a"), new byte[20]);
+		Path b = Files.write(folder.resolve("b"), new byte[10]);
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir)) {
+				DirectoryNode sub = f.root.addChild("sub", folder);
+				// The FX callback cannot publish until this event handler yields.
+				f.view.navigateTo(sub);
+				assertTrue(f.view.contentsPane().fileLoader().isLoading());
+				f.view.dispatchTopLevelKey(selectAllKey());
+				f.view.dispatchTopLevelKey(new KeyEvent(KeyEvent.KEY_PRESSED, "", "", KeyCode.DELETE,
+						false, false, false, false));
+				assertTrue(f.view.stagingTray().isEmpty());
+				f.view.dispatchTopLevelKey(new KeyEvent(KeyEvent.KEY_PRESSED, "", "", KeyCode.DELETE,
+						true, false, false, false));
+				assertTrue(f.view.stagingTray().isEmpty());
+				FxTestSupport.awaitFiles(f.view);
+				assertEquals(2, f.table.getSelectionModel().getSelectedItems().size());
+				f.view.handleDeleteKey();
+				assertEquals(List.of(a, b), f.view.stagingTray().items().stream().map(StagedItem::path).toList());
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void selectAllSurvivesListingRestartWhenDeletionFinishesInAnotherFolder() throws Exception {
+		Path folder = Files.createDirectory(tempDir.resolve("sub"));
+		Path a = Files.write(folder.resolve("a"), new byte[30]);
+		Path b = Files.write(folder.resolve("b"), new byte[20]);
+		Path c = Files.write(folder.resolve("c"), new byte[10]);
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir)) {
+				f.root.addFile(50);
+				DirectoryNode sub = f.root.addChild("sub", folder);
+				f.view.navigateTo(sub);
+				f.view.dispatchTopLevelKey(selectAllKey());
+				assertTrue(f.view.contentsPane().fileLoader().isLoading());
+				StagedItem deleted = new StagedItem(false, tempDir.resolve("other"), 50, null, f.root);
+				var delta = new DeleteAccounting.Delta(Set.of("other"), 50, 1, false);
+				f.view.updateAfterDelete(new DeleteResult(List.of(deleted), List.of(), Map.of(f.root, delta)));
+				assertTrue(f.view.contentsPane().fileLoader().isLoading());
+				FxTestSupport.awaitFiles(f.view);
+				assertEquals(3, f.table.getSelectionModel().getSelectedItems().size());
+				f.view.dispatchTopLevelKey(new KeyEvent(KeyEvent.KEY_PRESSED, "", "", KeyCode.DELETE,
+						false, false, false, false));
+				assertEquals(List.of(a, b, c), f.view.stagingTray().items().stream().map(StagedItem::path).toList());
+
+				// A failed batch with no successful rows takes the other cache-refresh path.
+				f.view.stagingTray().clear();
+				f.view.invalidateListedFiles();
+				f.view.refreshTable();
+				f.view.dispatchTopLevelKey(selectAllKey());
+				f.view.updateAfterDelete(new DeleteResult(List.of(), List.of("busy"), Map.of()));
+				FxTestSupport.awaitFiles(f.view);
+				assertEquals(3, f.table.getSelectionModel().getSelectedItems().size());
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void pendingSelectAllWorksWithTableFocusAndCancelsOnNavigationOrExplicitSelection() throws Exception {
+		Path first = Files.createDirectory(tempDir.resolve("first"));
+		Path child = Files.createDirectory(first.resolve("child"));
+		Files.write(first.resolve("a"), new byte[5]);
+		Path second = Files.createDirectory(tempDir.resolve("second"));
+		Files.write(second.resolve("b"), new byte[5]);
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir)) {
+				DirectoryNode a = f.root.addChild("first", first);
+				a.addChild("child", child);
+				DirectoryNode b = f.root.addChild("second", second);
+				f.view.navigateTo(a);
+				f.table.fireEvent(selectAllKey());
+				FxTestSupport.awaitFiles(f.view);
+				assertEquals(2, f.table.getSelectionModel().getSelectedItems().size());
+
+				f.view.navigateTo(b);
+				f.view.dispatchTopLevelKey(selectAllKey());
+				f.navigate(a);
+				f.assertSelectionCleared();
+				f.view.navigateTo(b);
+				f.view.navigateTo(a);
+				f.view.dispatchTopLevelKey(selectAllKey());
+				f.table.getSelectionModel().selectFirst();
+				FxTestSupport.awaitFiles(f.view);
+				assertEquals(1, f.table.getSelectionModel().getSelectedItems().size());
+				assertEquals("child", f.table.getSelectionModel().getSelectedItem().name());
+
+				f.navigate(b);
+				f.view.handleDeleteKey();
+				assertEquals(second, f.view.stagingTray().items().getFirst().path());
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void failedListingCannotConvertPendingSelectAllIntoFolderStaging() throws Exception {
+		Path absent = tempDir.resolve("absent");
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir)) {
+				f.view.navigateTo(f.root.addChild("absent", absent));
+				f.view.dispatchTopLevelKey(selectAllKey());
+				FxTestSupport.awaitFiles(f.view);
+				assertTrue(f.view.contentsPane().fileLoader().failed());
+				f.view.handleDeleteKey();
+				assertTrue(f.view.stagingTray().isEmpty());
+			}
+			return null;
+		});
+	}
+
+	private static KeyEvent selectAllKey() {
+		boolean mac = System.getProperty("os.name", "").startsWith("Mac");
+		return new KeyEvent(KeyEvent.KEY_PRESSED, "a", "A", KeyCode.A, false, !mac, false, mac);
+	}
+
+	@Test
+	void drillingIntoSmallLeafExposesItsFilesAndReleasesThemOnNavigation() throws Exception {
+		Path folder = Files.createDirectory(tempDir.resolve("leaf"));
+		Files.write(folder.resolve("one"), new byte[10]);
+		Files.write(folder.resolve("two"), new byte[20]);
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir)) {
+				DirectoryNode leaf = f.root.addChild("leaf", folder);
+				leaf.addFile(10);
+				leaf.addFile(20);
+				f.navigate(leaf);
+				DirectoryFileLoader loader = f.view.contentsPane().fileLoader();
+				assertEquals(List.of("two", "one"),
+						loader.sectorsFor(leaf).stream().map(DirectoryNode::name).toList());
+				assertTrue(leaf.children().isEmpty());
+				assertEquals(2, f.table.getItems().size());
+				f.navigate(f.root);
+				assertTrue(loader.sectorsFor(leaf).isEmpty());
+				assertEquals(30, f.root.totalBytes());
+				assertEquals(2, f.root.totalFileCount());
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void refreshingSameFilenameReplacesSizeAndRetainsSelection() throws Exception {
+		Path file = Files.write(tempDir.resolve("keep.txt"), new byte[8]);
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir)) {
+				f.select("keep.txt");
+				Files.write(file, new byte[14]);
+				f.view.invalidateListedFiles();
+				f.view.refreshTable();
+				FxTestSupport.awaitFiles(f.view);
+				assertEquals(14, f.table.getSelectionModel().getSelectedItem().currentSize());
+				assertEquals(14, f.table.getItems().getFirst().currentSize());
 			}
 			return null;
 		});
@@ -401,7 +565,7 @@ class DiskViewTableTest {
 	void realProductionConstructorScansAndRescansViaRKeyWithSingleUseScanners() throws Exception {
 		Path scanDir = Files.createDirectory(tempDir.resolve("live-rescan"));
 		Files.write(scanDir.resolve("first.bin"), new byte[150]);
-		Volume volume = new Volume("LiveTest", "test", scanDir, 10_000, 9_000, 1_000, "test", StorageProfile.SSD);
+		Volume volume = new Volume("LiveTest", "test", scanDir, 10_000, 9_000, 1_000, "test", StorageProfile.SSD, false);
 
 		DiskView view = onFxThread(() -> new DiskView(volume, ColorScheme.DARK));
 		try {
@@ -411,6 +575,7 @@ class DiskViewTableTest {
 			// Add another file on disk and trigger R-key rescan through dispatchTopLevelKey:
 			Files.write(scanDir.resolve("second.bin"), new byte[275]);
 			onFxThread(() -> {
+				FxTestSupport.awaitFiles(view);
 				view.contentsPane().table().getSelectionModel().selectFirst();
 				view.handleDeleteKey();
 				assertEquals(1, view.stagingTray().items().size());
@@ -561,9 +726,11 @@ class DiskViewTableTest {
 
 		void navigate(DirectoryNode destination) {
 			view.navigateTo(destination);
+			FxTestSupport.awaitFiles(view);
 		}
 
 		void select(String... names) {
+			FxTestSupport.awaitFiles(view);
 			table.getSelectionModel().clearSelection();
 			for (String name : names) {
 				int index = -1;

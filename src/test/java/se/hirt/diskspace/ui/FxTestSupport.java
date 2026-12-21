@@ -28,7 +28,10 @@
  */
 package se.hirt.diskspace.ui;
 
+import javafx.animation.KeyFrame;
+import javafx.animation.Timeline;
 import javafx.application.Platform;
+import javafx.util.Duration;
 
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -45,6 +48,30 @@ final class FxTestSupport {
 	private static boolean toolkitStarted;
 
 	private FxTestSupport() {
+	}
+
+	/** Let real asynchronous listings and FX callbacks run in tests that drive the table on FX. */
+	static void awaitFiles(DiskView view) {
+		DirectoryFileLoader loader = view.contentsPane().fileLoader();
+		if (!loader.isLoading())
+			return;
+		Object key = new Object();
+		long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+		Timeline timer = new Timeline();
+		timer.getKeyFrames().add(new KeyFrame(Duration.millis(10), event -> {
+			if (!loader.isLoading() || System.nanoTime() >= deadline) {
+				timer.stop();
+				Platform.exitNestedEventLoop(key, null);
+			}
+		}));
+		timer.setCycleCount(Timeline.INDEFINITE);
+		timer.play();
+		try {
+			Platform.enterNestedEventLoop(key);
+		} finally {
+			timer.stop();
+		}
+		assertTrue(!loader.isLoading(), "Timed out waiting for file listing");
 	}
 
 	static synchronized void startToolkit() throws InterruptedException {

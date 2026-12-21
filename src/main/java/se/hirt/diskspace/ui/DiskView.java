@@ -85,7 +85,6 @@ import se.hirt.diskspace.ui.theme.Theme;
 
 import java.io.IOException;
 import java.nio.file.Files;
-import java.nio.file.InvalidPathException;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
@@ -97,6 +96,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -509,6 +509,15 @@ public final class DiskView {
 				pathContextMenu,
 				new ContentsTablePane.Callbacks() {
 					@Override
+					public void filesLoaded() {
+						refreshTable();
+						if (!scanning && currentVisualization.isAnimating())
+							currentVisualization.refreshAnimationTarget(canvas.getWidth(), canvas.getHeight(),
+									buildRenderContext(activeScanState));
+						redrawWith("files-loaded");
+					}
+
+					@Override
 					public Color nodeColor(DirectoryNode node) {
 						return getNodeColor(node);
 					}
@@ -517,12 +526,8 @@ public final class DiskView {
 					public boolean isStaged(Entry entry) {
 						if (stagingTray.isEmpty())
 							return false;
-						try {
-							StagedItem item = entryToStaged(entry);
-							return item != null && stagingTray.isStaged(item.path());
-						} catch (InvalidPathException e) {
-							return false;
-						}
+						StagedItem item = entryToStaged(entry);
+						return item != null && stagingTray.isStaged(item.path());
 					}
 
 					@Override
@@ -588,6 +593,11 @@ public final class DiskView {
 		// dispatchTopLevelKey.
 		root.setFocusTraversable(true);
 		root.addEventHandler(KeyEvent.KEY_PRESSED, this::dispatchTopLevelKey);
+		// TableView otherwise consumes Select All before the view can defer it for pending files.
+		contentsPane.table().addEventFilter(KeyEvent.KEY_PRESSED, e -> {
+			if (isSelectAll(e))
+				dispatchTopLevelKey(e);
+		});
 		// Manual auto-hide for the path context menu. PopupWindow's built-in autoHide reliably
 		// fires when the click target lands on a recycled node (e.g. a TableRow that gets
 		// rebuilt as the selection model changes), but stays put when the click is on the same
@@ -680,7 +690,7 @@ public final class DiskView {
 	}
 
 	void invalidateListedFiles() {
-		contentsPane.invalidateListedFiles();
+		contentsPane.fileLoader().reload(Set.of());
 	}
 
 	static void setSkipFdaPromptForTests(boolean skip) {
@@ -726,7 +736,8 @@ public final class DiskView {
 		Scanner.HubState hub = s != null ? s.hubState() : Scanner.HubState.DEFAULT;
 		return new RenderContext(scanRoot, viewRoot, state.hiddenNode, hoverNode, hoveringHub,
 				hoveringFreeSpace, hoveringUnaccounted, hideFreeSpace, displayVolume, scanning,
-				p.files(), p.bytes(), p.path(), hub);
+				p.files(), p.bytes(), p.path(), hub,
+				scanning ? List.of() : contentsPane.fileLoader().sectorsFor(viewRoot));
 	}
 
 	/**
@@ -734,6 +745,7 @@ public final class DiskView {
 	 * {@link Platform#runLater} callbacks don't fire into a half-torn-down toolkit.
 	 */
 	public void shutdown() {
+		contentsPane.fileLoader().invalidate();
 		ScanRunState previous = activeScanState;
 		activeScanState = new ScanRunState(scanGeneration.incrementAndGet(), null);
 		if (previous.scanner != null) {
@@ -801,11 +813,9 @@ public final class DiskView {
 			e.consume();
 			return;
 		}
-		// Ctrl+A (Cmd+A on macOS) selects every row in the contents table. TableView handles the chord
-		// itself while it has focus (and consumes it, so we never see it here); this covers focus being
-		// on the canvas, breadcrumb or tab header so the chord works from anywhere in the view.
-		if (e.getCode() == KeyCode.A && e.isShortcutDown() && !e.isAltDown() && !e.isShiftDown()) {
-			if (!anyOverlayVisible() && !contentsPane.items().isEmpty()) {
+		// Ctrl+A (Cmd+A on macOS) works from the table, canvas, breadcrumb or tab header.
+		if (isSelectAll(e)) {
+			if (!anyOverlayVisible()) {
 				emitUserAction(isMac() ? "Cmd+A" : "Ctrl+A", "select-all");
 				contentsPane.selectAll();
 			}
@@ -928,6 +938,10 @@ public final class DiskView {
 		}
 	}
 
+	private static boolean isSelectAll(KeyEvent e) {
+		return e.getCode() == KeyCode.A && e.isShortcutDown() && !e.isAltDown() && !e.isShiftDown();
+	}
+
 	private boolean anyOverlayVisible() {
 		return (helpOverlay != null && helpOverlay.isVisible())
 				|| (aboutOverlay != null && aboutOverlay.isVisible())
@@ -965,7 +979,7 @@ public final class DiskView {
 			stagingTray.toggle(contentsSel.stream().map(this::entryToStaged).toList());
 			return;
 		}
-		if (viewRoot != null && viewRoot != scanRoot) {
+		if (viewRoot != null && viewRoot != scanRoot && contentsPane.canStageCurrentFolder()) {
 			stagingTray.stage(dirToStaged(viewRoot));
 		}
 	}
@@ -974,7 +988,7 @@ public final class DiskView {
 		if (e.isDirectory()) {
 			return dirToStaged(e.dirNode());
 		}
-		Path filePath = (viewRoot != null && viewRoot.path() != null) ? viewRoot.path().resolve(e.name()) : null;
+		Path filePath = DirectoryFileLoader.childPath(viewRoot, e.name());
 		// For a file row, the parent node is whatever directory we're currently viewing.
 		return new StagedItem(false, filePath, e.staticSize(), null, viewRoot);
 	}
@@ -1001,11 +1015,11 @@ public final class DiskView {
 	}
 
 	void updateAfterDelete(DeleteResult result) {
-		// A failed recursive deletion can already have unlinked some of its children.
-		contentsPane.invalidateListedFiles();
 		if (target.volumeRoot())
 			refreshVolumeSpace(() -> redrawWith("volume-space"));
 		if (result.deleted().isEmpty()) {
+			// A failed recursive deletion can already have unlinked some of its children.
+			invalidateListedFiles();
 			refreshTable();
 			return;
 		}
@@ -1020,6 +1034,8 @@ public final class DiskView {
 				animateRemoval ? sunburst.computeLayout(viewRoot, canvasW, canvasH, beforeCtx) : null;
 		DirectoryNode previousViewRoot = viewRoot;
 
+		DeleteAccounting.Delta removedHere = result.files().get(viewRoot);
+		contentsPane.fileLoader().reload(removedHere == null ? Set.of() : removedHere.names());
 		for (StagedItem si : result.deleted()) {
 			if (si.isDirectory()) {
 				DirectoryNode node = si.dirNode();
@@ -1450,7 +1466,7 @@ public final class DiskView {
 
 	void refreshTable() {
 		ScanRunState state = activeScanState;
-		contentsPane.refresh(viewRoot, scanRoot, state.hiddenNode, state.permDeniedCount);
+		contentsPane.refresh(viewRoot, scanRoot, state.hiddenNode, state.permDeniedCount, state.physical);
 	}
 
 	/**
@@ -1487,11 +1503,10 @@ public final class DiskView {
 			return null;
 		if (entry.isDirectory())
 			return targetFor(entry.dirNode());
-		Path base = (viewRoot != null) ? viewRoot.path() : null;
-		if (base == null)
+		StagedItem item = entryToStaged(entry);
+		if (item.path() == null)
 			return null;
-		Path filePath = base.resolve(entry.name());
-		return new PathTarget(filePath, TargetKind.FILE, () -> stagingTray.stage(entryToStaged(entry)));
+		return new PathTarget(item.path(), TargetKind.FILE, () -> stagingTray.stage(item));
 	}
 
 	/**

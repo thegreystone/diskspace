@@ -32,6 +32,8 @@ import se.hirt.diskspace.model.DirectoryNode;
 import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.scan.Scanner;
 
+import java.util.List;
+
 /**
  * Per-frame, read-only snapshot of "what to draw." Built by the view (DiskView) once per render pulse and handed to the
  * active {@link Visualization}. Excludes anything animation-related — each visualization tracks its own animation state
@@ -70,9 +72,25 @@ import se.hirt.diskspace.scan.Scanner;
  * @param hubState
  * 		scanner-supplied overrides for the sunburst hub (title / subtitle / progress arc), snapshot at render time; never
  *        {@code null}, may be {@link Scanner.HubState#DEFAULT}
+ * @param fileSectors
+ * 		temporary file detail for the viewed directory only. Empty keeps the scan's original sectors.
  */
 public record RenderContext(DirectoryNode scanRoot, DirectoryNode viewRoot, DirectoryNode hiddenNode,
                             DirectoryNode hoverNode, boolean hoveringHub, boolean hoveringFreeSpace,
                             boolean hoveringUnaccounted, boolean hideFreeSpace, Volume target, boolean scanning,
-                            long progressFiles, long progressBytes, String progressPath, Scanner.HubState hubState) {
+                            long progressFiles, long progressBytes, String progressPath, Scanner.HubState hubState,
+                            List<DirectoryNode> fileSectors) {
+	public RenderContext {
+		fileSectors = List.copyOf(fileSectors);
+	}
+
+	/** Replace the scan's file sectors only in the defensive snapshot used for this frame. */
+	public List<DirectoryNode> childrenOf(DirectoryNode parent) {
+		List<DirectoryNode> children = parent.children();
+		if (parent == viewRoot && !fileSectors.isEmpty()) {
+			children.removeIf(DirectoryNode::isFileSector);
+			children.addAll(fileSectors);
+		}
+		return children;
+	}
 }

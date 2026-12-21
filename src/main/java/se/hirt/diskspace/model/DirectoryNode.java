@@ -242,7 +242,8 @@ public final class DirectoryNode {
 	}
 
 	/**
-	 * Apply a completed batch once per parent. A named sector may disappear with no byte delta
+	 * Apply a completed batch once per parent, only after the scan and sector injection finish.
+	 * A named sector may disappear with no byte delta
 	 * (another hardlink still exists). File sectors only represent bytes already counted here.
 	 */
 	public void removeDeletedFiles(Set<String> names, long bytes, int count, long sectorThreshold) {
@@ -292,8 +293,10 @@ public final class DirectoryNode {
 	}
 
 	/**
-	 * Removes a child subtree after it has been deleted on disk. Subtracts the child's contribution from this node and
-	 * every ancestor.
+	 * Removes a child subtree after it has been deleted on disk. Only call after scan workers have drained
+	 * and file sectors have been injected. Subtracts the child's scanned contribution from this node
+	 * and every ancestor. Whole-folder deletion does not probe descendants for cross-directory hardlinks
+	 * or clones. A rescan may reassign their charge to a surviving file in another directory.
 	 */
 	public void removeChild(DirectoryNode child) {
 		if (child == null || child.isFileSector())

@@ -116,6 +116,12 @@ public final class SunburstVisualization implements Visualization {
 		return animating;
 	}
 
+	@Override
+	public void refreshAnimationTarget(double width, double height, RenderContext ctx) {
+		if (animating && animNewViewRoot == ctx.viewRoot())
+			animNew = computeLayout(animNewViewRoot, width, height, ctx);
+	}
+
 	/**
 	 * Number of annular sectors painted in the most recently rendered frame. The sunburst applies sub-pixel arc culling
 	 * (sectors projecting to less than one pixel of sweep don't draw) plus a "Smaller files" leaf aggregate, so this is
@@ -303,7 +309,8 @@ public final class SunburstVisualization implements Visualization {
 		// parent.children() is already in size-desc order — skip the snapshot+sort and iterate directly,
 		// reading totalBytes() inline. This kills the per-render TimSort that JFR flagged as the dominant
 		// render-CPU cost on large trees (1.38M-node SUNBURST snapshots).
-		if (parent != ctx.scanRoot() && parent.isSortStableByTotalBytes()) {
+		if (parent != ctx.scanRoot() && parent.isSortStableByTotalBytes()
+				&& (parent != ctx.viewRoot() || ctx.fileSectors().isEmpty())) {
 			double a = startDeg;
 			for (DirectoryNode child : parent.children()) {
 				long size = child.totalBytes();
@@ -322,7 +329,7 @@ public final class SunburstVisualization implements Visualization {
 
 		// Slow path (mid-scan, OR scanRoot which needs Hidden pinned last): snapshot child sizes alongside the
 		// nodes so the comparator can read primitive long fields (no boxing, no map lookup per comparison).
-		List<SizedNode> ordered = snapshotSized(parent.children());
+		List<SizedNode> ordered = snapshotSized(ctx.childrenOf(parent));
 		final DirectoryNode hidden = ctx.hiddenNode();
 		ordered.sort((a, b) -> {
 			boolean aHidden = (a.node == hidden);
