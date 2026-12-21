@@ -42,6 +42,7 @@ import se.hirt.diskspace.model.DirectoryNode;
 import se.hirt.diskspace.model.StorageProfile;
 import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.platform.Capabilities;
+import se.hirt.diskspace.platform.DefaultFileInspector;
 import se.hirt.diskspace.scan.Scanner;
 import se.hirt.diskspace.ui.DeleteWorker.DeleteResult;
 import se.hirt.diskspace.ui.DeleteWorker.StagedItem;
@@ -53,6 +54,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -183,6 +185,54 @@ class DiskViewTrashTest {
 			}
 			return null;
 		});
+	}
+
+	@Test
+	void permanentDeleteKeepsRefusedMountStagedAndOnlyRemovesSuccessfulRows() throws Exception {
+		Path scan = Files.createDirectory(tempDir.resolve("scan")).toRealPath();
+		Path mount = Files.createDirectory(scan.resolve("mounted"));
+		Path protectedFile = Files.write(mount.resolve("keep.bin"), new byte[300]);
+		Path cache = Files.createDirectory(scan.resolve("cache"));
+		Files.write(cache.resolve("remove.bin"), new byte[120]);
+
+		Fixture f = onFxThread(() -> new Fixture(scan, Capabilities.Trash.NOOP));
+		try {
+			List<StagedItem> batch = onFxThread(() -> {
+				f.root.addChild("mounted", mount).addFile(300);
+				f.root.addChild("cache", cache).addFile(120);
+				f.view.refreshTable();
+				f.select("mounted", "cache");
+				f.view.handleDeleteKey();
+				return List.copyOf(f.view.stagingTray().items());
+			});
+			assertEquals(2, batch.size());
+			DeleteResult result = DeleteWorker.executeBatch(batch, false, Capabilities.Trash.NOOP,
+					DefaultFileInspector.INSTANCE, () -> Set.of(mount));
+			assertEquals(1, result.succeeded());
+			assertEquals(cache, result.deleted().getFirst().path());
+			assertEquals(1, result.failures().size());
+			assertTrue(result.failures().getFirst().contains(mount.toString()));
+			assertTrue(Files.exists(protectedFile));
+			assertFalse(Files.exists(cache));
+
+			onFxThread(() -> {
+				// Apply the successful rows as StagingTray does, without opening its failure alert.
+				f.view.updateAfterDelete(result.deleted());
+				List<StagedItem> staged = f.view.stagingTray().items();
+				staged.removeAll(result.deleted());
+				assertEquals(1, staged.size());
+				assertEquals(mount, staged.getFirst().path());
+				assertEquals(List.of(staged.getFirst().dirNode()), List.copyOf(f.root.children()));
+				assertEquals(300L, f.root.totalBytes());
+				assertEquals(1L, f.root.totalFileCount());
+				return null;
+			});
+		} finally {
+			onFxThread(() -> {
+				f.close();
+				return null;
+			});
+		}
 	}
 
 	@Test
