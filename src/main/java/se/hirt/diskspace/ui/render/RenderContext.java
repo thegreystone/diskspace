@@ -31,8 +31,10 @@ package se.hirt.diskspace.ui.render;
 import se.hirt.diskspace.model.DirectoryNode;
 import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.scan.Scanner;
+import se.hirt.diskspace.ui.SizeFormat;
 
 import java.util.List;
+import java.util.Set;
 
 /**
  * Per-frame, read-only snapshot of "what to draw." Built by the view (DiskView) once per render pulse and handed to the
@@ -74,14 +76,44 @@ import java.util.List;
  *        {@code null}, may be {@link Scanner.HubState#DEFAULT}
  * @param fileSectors
  * 		temporary file detail for the viewed directory only. Empty keeps the scan's original sectors.
+ * @param selectedNodes
+ * 		chart nodes corresponding to selected table rows
+ * @param partial
+ * 		whether the scan stopped or failed before every folder could be counted
  */
 public record RenderContext(DirectoryNode scanRoot, DirectoryNode viewRoot, DirectoryNode hiddenNode,
                             DirectoryNode hoverNode, boolean hoveringHub, boolean hoveringFreeSpace,
                             boolean hoveringUnaccounted, boolean hideFreeSpace, Volume target, boolean scanning,
                             long progressFiles, long progressBytes, String progressPath, Scanner.HubState hubState,
-                            List<DirectoryNode> fileSectors) {
+                            List<DirectoryNode> fileSectors, Set<DirectoryNode> selectedNodes, boolean partial) {
 	public RenderContext {
 		fileSectors = List.copyOf(fileSectors);
+		selectedNodes = Set.copyOf(selectedNodes);
+	}
+
+	public boolean isSelected(DirectoryNode node) {
+		return node != null && selectedNodes.contains(node);
+	}
+
+	/** Real folders and scan-time aggregates can be incomplete. Loaded files and Hidden are independent totals. */
+	public boolean incomplete(DirectoryNode node) {
+		if (!partial || node == null)
+			return false;
+		return node.isFileSector() ? node.path() == null && !fileSectors.contains(node) : node.path() != null;
+	}
+
+	/** Percentages are always relative to the displayed directory, never to the device. */
+	public String sizeWithShare(DirectoryNode node) {
+		String size = SizeFormat.scannedSize(node.totalBytes(), incomplete(node));
+		if (viewRoot == null || scanning || partial)
+			return size;
+		DirectoryNode ancestor = node.parent();
+		while (ancestor != null && ancestor != viewRoot)
+			ancestor = ancestor.parent();
+		if (ancestor == null)
+			return size;
+		String share = SizeFormat.share(node.totalBytes(), viewRoot.totalBytes(), viewRoot.totalsApproximate());
+		return "—".equals(share) ? size : size + " · " + share;
 	}
 
 	/** Replace the scan's file sectors only in the defensive snapshot used for this frame. */

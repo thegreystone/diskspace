@@ -136,6 +136,12 @@ final class DirectoryFileLoader {
 				? listing.sectors : List.of();
 	}
 
+	/** An interim listing can animate surviving sectors but cannot substantiate exact file shares. */
+	boolean matchesScan(DirectoryNode viewRoot) {
+		return viewRoot != null && viewRoot == root && !reload && !isLoading() && !failed()
+				&& listing.bytes == viewRoot.ownBytes();
+	}
+
 	/** Keep surviving rows selectable until a same-directory refresh replaces them. */
 	void reload(Set<String> removed) {
 		cancel();
@@ -181,9 +187,12 @@ final class DirectoryFileLoader {
 	private static Listing buildListing(DirectoryNode dir, List<Entry> files, List<DirectoryNode> previous) {
 		// A deletion tween matches nodes by identity. Reuse surviving sectors in its target layout.
 		var existing = new HashMap<String, DirectoryNode>();
+		DirectoryNode rollup = null;
 		for (DirectoryNode sector : previous) {
 			if (sector.path() != null)
 				existing.put(sector.name(), sector);
+			else
+				rollup = sector;
 		}
 		List<DirectoryNode> sectors = new ArrayList<>();
 		long total = 0, smaller = 0;
@@ -193,7 +202,7 @@ final class DirectoryFileLoader {
 			if (bytes == 0)
 				break;
 			if (bytes > Long.MAX_VALUE - total)
-				return new Listing(List.copyOf(files), List.of(), 0, false);
+				return new Listing(List.copyOf(files), List.of(), -1, false);
 			total += bytes;
 			if (sectors.size() < MAX_FILE_SECTORS) {
 				Path path = childPath(dir, file.name());
@@ -206,8 +215,11 @@ final class DirectoryFileLoader {
 			smaller += bytes;
 			grouped++;
 		}
-		if (grouped > 0)
-			sectors.add(sector(dir, "Smaller files (" + grouped + ")", null, smaller));
+		if (grouped > 0) {
+			String name = "Smaller files (" + grouped + ")";
+			sectors.add(rollup != null && rollup.totalBytes() == smaller && rollup.name().equals(name)
+					? rollup : sector(dir, name, null, smaller));
+		}
 		return new Listing(List.copyOf(files), List.copyOf(sectors), total, false);
 	}
 

@@ -35,6 +35,26 @@ package se.hirt.diskspace.ui;
  */
 public final class SizeFormat {
 
+	/** Scanned folder bytes are a lower bound when a scan stops before visiting every entry. */
+	public static String scannedSize(long bytes, boolean incompleteFolder) {
+		return incompleteFolder ? (bytes == 0 ? "Unknown" : "≥ " + format(bytes)) : format(bytes);
+	}
+
+	/** Percentage of the currently viewed folder, suppressed for inconsistent or incomplete totals. */
+	public static String share(long bytes, long total, boolean approximate) {
+		if (total <= 0 || bytes < 0 || bytes > total)
+			return "—";
+		String prefix = approximate ? "≈" : "";
+		if (bytes == 0 || bytes == total)
+			return prefix + (bytes == 0 ? "0%" : "100%");
+		double percent = 100.0 * bytes / total;
+		if (percent < 0.1)
+			return prefix + String.format("<%.1f%%", 0.1);
+		if (percent > 99.9)
+			return prefix + String.format(">%.1f%%", 99.9);
+		return prefix + String.format("%.1f%%", percent);
+	}
+
 	public enum Mode {
 		DECIMAL("Decimal (GB)",
 				"Base-1000 SI units (KB, MB, GB, TB). Matches Finder, Disk Utility, and how drive manufacturers spec capacity."),

@@ -81,6 +81,133 @@ class DeleteAccountingTest {
 	}
 
 	@Test
+	void unlinkInAnotherDirectoryCannotConsumeTheSurvivorsCharge() throws IOException {
+		var other = parent.addChild("other", Files.createDirectory(dir.resolve("other")));
+		StagedItem first = file("a");
+		var last = new StagedItem(false, Files.createFile(other.path().resolve("b")), 200, null, other, false);
+		parent.addFile(200); // The scan charged the shared allocation here.
+		other.addFile(200); // Only the independent file c was charged here.
+		var result = DeleteWorker.executeBatch(List.of(first, last), false, Capabilities.Trash.NOOP, new Inspector() {
+			@Override
+			public ListedFile inspectFile(Path path, boolean physical) {
+				return new ListedFile(path.getFileName().toString(), 200,
+						Files.exists(first.path()) ? SHARED_OR_APPROXIMATE : PHYSICAL_EXACT);
+			}
+
+			@Override
+			public List<ListedFile> listFiles(Path path, boolean physical) {
+				assertEquals(other.path(), path);
+				assertFalse(Files.exists(last.path()));
+				return List.of(new ListedFile("c", 200, PHYSICAL_EXACT));
+			}
+		}, Set::of, false, true);
+		assertEquals(List.of(first, last), result.deleted());
+		assertEquals(new DeleteAccounting.Delta(Set.of("b"), 0, 0, true), result.files().get(other));
+	}
+
+	@Test
+	void exactLogicalNamesInDifferentParentsStillReserveSurvivingCharges() throws IOException {
+		var other = parent.addChild("other", Files.createDirectory(dir.resolve("other")));
+		parent.addFile(200);
+		other.addFile(400);
+		var accounting = new DeleteAccounting(new Inspector() {
+			@Override
+			public List<ListedFile> listFiles(Path path, boolean physical) {
+				assertFalse(physical);
+				return path.equals(dir) ? List.of() : List.of(new ListedFile("c", 400, LOGICAL_EXACT));
+			}
+		}, false);
+		var b = new StagedItem(false, other.path().resolve("b"), 200, null, other, false);
+		accounting.removed(b, new ListedFile("b", 200, LOGICAL_EXACT), false);
+		accounting.removed(file("a", 200), new ListedFile("a", 200, LOGICAL_EXACT), false);
+		var result = accounting.finish();
+		assertEquals(new DeleteAccounting.Delta(Set.of("b"), 0, 0, true), result.get(other));
+		assertEquals(new DeleteAccounting.Delta(Set.of("a"), 200, 1, false), result.get(parent));
+	}
+
+	@Test
+	void recursiveUnlinkAndLaterBatchesBothProtectSurvivingFiles() throws IOException {
+		var other = parent.addChild("other", Files.createDirectory(dir.resolve("other")));
+		other.addFile(200);
+		var last = new StagedItem(false, other.path().resolve("b"), 200, null, other, false);
+		var inspector = new Inspector() {
+			@Override
+			public List<ListedFile> listFiles(Path path, boolean physical) {
+				return List.of(new ListedFile("c", 200, PHYSICAL_EXACT));
+			}
+		};
+		var exact = new ListedFile("b", 200, PHYSICAL_EXACT);
+		var mixed = new DeleteAccounting(inspector, true);
+		mixed.directoryUnlinkAttempted();
+		mixed.removed(last, exact, false);
+		var protectedDelta = new DeleteAccounting.Delta(Set.of("b"), 0, 0, true);
+		assertEquals(protectedDelta, mixed.finish().get(other));
+
+		var first = new DeleteAccounting(inspector, true);
+		first.removed(file("a"), new ListedFile("a", 200, SHARED_OR_APPROXIMATE), false);
+		assertTrue(first.finish().get(parent).approximate());
+		parent.markTotalsApproximate(); // Applied by DiskView between batches.
+		var second = new DeleteAccounting(inspector, true);
+		second.removed(last, exact, false);
+		assertEquals(protectedDelta, second.finish().get(other));
+	}
+
+	@Test
+	void growthAndShrinkAfterStagingRecheckTheSurvivorsInEitherMode() {
+		parent.addFile(100);
+		parent.addFile(400);
+		var staged = new StagedItem(false, dir.resolve("b"), 100, null, parent, false);
+		for (boolean physical : List.of(false, true)) {
+			var exact = physical ? PHYSICAL_EXACT : LOGICAL_EXACT;
+			for (long measured : List.of(200L, 50L)) {
+				events.clear();
+				var accounting = new DeleteAccounting(new Inspector() {
+					@Override
+					public List<ListedFile> listFiles(Path path, boolean preferPhysicalSize) {
+						assertEquals(physical, preferPhysicalSize);
+						events.add("list");
+						return List.of(new ListedFile("c", 400, exact));
+					}
+				}, physical);
+				accounting.removed(staged, new ListedFile("b", measured, exact), false);
+				var delta = accounting.finish().get(parent);
+				assertEquals(List.of("list"), events);
+				assertEquals(Math.min(100, measured), delta.bytes());
+				assertEquals(1, delta.count());
+				assertTrue(delta.approximate());
+			}
+		}
+	}
+
+	@Test
+	void unlistedFileWithFailedReconciliationKeepsTheOriginalCharge() {
+		parent.addFile(200);
+		var accounting = new DeleteAccounting(new Inspector() {
+			@Override
+			public List<ListedFile> listFiles(Path path, boolean physical) throws IOException {
+				throw new IOException("unavailable");
+			}
+		}, false);
+		var unlisted = new StagedItem(false, dir.resolve("b"), 200, null, parent);
+		accounting.removed(unlisted, new ListedFile("b", 200, LOGICAL_EXACT), false);
+		assertEquals(new DeleteAccounting.Delta(Set.of("b"), 0, 0, true), accounting.finish().get(parent));
+	}
+
+	@Test
+	void newlyListedFileDoesNotTakeBytesOrCountFromAnOlderFile() throws IOException {
+		parent.addFile(200);
+		var late = new StagedItem(false, dir.resolve("late"), 100, null, parent);
+		var accounting = new DeleteAccounting(new Inspector() {
+			@Override
+			public List<ListedFile> listFiles(Path path, boolean physical) {
+				return List.of(new ListedFile("survivor", 200, LOGICAL_EXACT));
+			}
+		}, false);
+		accounting.removed(late, new ListedFile("late", 100, LOGICAL_EXACT), true);
+		assertEquals(new DeleteAccounting.Delta(Set.of("late"), 0, 0, true), accounting.finish().get(parent));
+	}
+
+	@Test
 	void missingOrMismatchedProbeNeverFallsBackToStagingSize() throws IOException {
 		StagedItem a = file("a");
 		StagedItem b = file("b");
@@ -101,7 +228,7 @@ class DeleteAccountingTest {
 	void trashUsesOnlyTheDropInSharedBytesAndIgnoresFailedMoves() throws IOException {
 		StagedItem a = file("a");
 		StagedItem b = file("b");
-		StagedItem exact = file("other");
+		StagedItem exact = file("other", 16);
 		parent.addFile(4096);
 		parent.addFile(16);
 		FileInspector inspector = new Inspector() {
@@ -260,7 +387,12 @@ class DeleteAccountingTest {
 	}
 
 	private StagedItem file(String name) throws IOException {
-		return new StagedItem(false, Files.createFile(dir.resolve(name)), 99999, null, parent);
+		return file(name, 4096);
+	}
+
+	private StagedItem file(String name, long bytes) throws IOException {
+		// Model an ordinary file staged from a matching, completed table listing.
+		return new StagedItem(false, Files.createFile(dir.resolve(name)), bytes, null, parent, false);
 	}
 
 	private class Inspector implements FileInspector {

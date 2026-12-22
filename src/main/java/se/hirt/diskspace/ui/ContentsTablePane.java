@@ -31,6 +31,9 @@ package se.hirt.diskspace.ui;
 import javafx.animation.KeyFrame;
 import javafx.animation.KeyValue;
 import javafx.animation.Timeline;
+import javafx.beans.InvalidationListener;
+import javafx.beans.WeakInvalidationListener;
+import javafx.beans.property.SimpleObjectProperty;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.collections.FXCollections;
 import javafx.collections.ListChangeListener;
@@ -42,6 +45,7 @@ import javafx.scene.control.OverrunStyle;
 import javafx.scene.control.SelectionMode;
 import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
+import javafx.scene.control.TablePosition;
 import javafx.scene.control.TableRow;
 import javafx.scene.control.TableView;
 import javafx.scene.control.Tooltip;
@@ -62,8 +66,14 @@ import se.hirt.diskspace.ui.theme.ColorScheme;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.function.Supplier;
 
 import static se.hirt.diskspace.ui.PathActions.css;
@@ -75,6 +85,8 @@ import static se.hirt.diskspace.ui.PathActions.css;
 final class ContentsTablePane {
 
 	interface Callbacks {
+		void highlightsChanged();
+
 		void filesLoaded();
 
 		Color nodeColor(DirectoryNode node);
@@ -106,6 +118,7 @@ final class ContentsTablePane {
 	private final DirectoryFileLoader fileLoader = new DirectoryFileLoader();
 
 	private final TableView<Entry> table = new TableView<>();
+	private final TableColumn<Entry, String> nameCol = new TableColumn<>("Name");
 	private final ObservableList<Entry> tableItems = FXCollections.observableArrayList();
 	private final Label rightHeader;
 	private final Label rightHeaderInfo;
@@ -115,6 +128,19 @@ final class ContentsTablePane {
 	private Path currentHeaderPath;
 	/** Root whose rows are currently displayed; selection is only preserved within this directory. */
 	private DirectoryNode displayedTableRoot;
+	private boolean partial;
+	private boolean scanning;
+	private long shareTotal;
+	private boolean approximateShare;
+	private boolean consistentFiles;
+	private boolean verifySurvivors;
+	private final Map<DirectoryNode, Long> folderSizes = new IdentityHashMap<>();
+	private final SimpleObjectProperty<Object> chartHoverKey = new SimpleObjectProperty<>();
+	private final Map<String, DirectoryNode> namedSectors = new HashMap<>();
+	private DirectoryNode smallerSector;
+	private Entry hoveredEntry;
+	private List<Entry> displayedFiles;
+	private Set<DirectoryNode> selectedNodes;
 	/** A delete elsewhere can restart this folder's listing while Select All is waiting. */
 	private DirectoryNode selectAllRoot;
 	private boolean emptySelectAll;
@@ -130,7 +156,11 @@ final class ContentsTablePane {
 
 		configureTable(styleRefreshers, pathContextMenu);
 		table.getSelectionModel().setSelectionMode(SelectionMode.MULTIPLE);
-		selectedItems().addListener((ListChangeListener<Entry>) change -> cancelSelectAll());
+		selectedItems().addListener((ListChangeListener<Entry>) change -> {
+			cancelSelectAll();
+			selectedNodes = null;
+			callbacks.highlightsChanged();
+		});
 
 		rightHeader = new Label("  " + initialDisplayName);
 		styleRefreshers.add(() -> rightHeader.setStyle(
@@ -188,12 +218,105 @@ final class ContentsTablePane {
 		return table.getSelectionModel().getSelectedItems();
 	}
 
+	/** A nested chart hit belongs to its first ancestor with a row in this table. */
+	private Object keyForHit(DirectoryNode node) {
+		if (displayedTableRoot == null)
+			return null;
+		while (node != null && node.parent() != displayedTableRoot)
+			node = node.parent();
+		if (node == null || !node.isFileSector())
+			return node;
+		return node.path() == null ? node : node.name();
+	}
+
+	void chartHover(DirectoryNode node) {
+		chartHoverKey.set(keyForHit(node));
+	}
+
+	boolean isChartHovered(Entry entry) {
+		Object key = chartHoverKey.get();
+		return entry != null && key != null && (rowKey(entry).equals(key)
+				|| key == smallerSector && !entry.isDirectory() && chartNode(entry) == smallerSector);
+	}
+
+	boolean selectFromChart(DirectoryNode node, boolean toggle) {
+		if (node.parent() != displayedTableRoot || node.isFileSector() && (node.path() == null || fileLoader.isLoading()))
+			return false;
+		Object key = keyForHit(node);
+		for (int i = 0; i < tableItems.size(); i++) {
+			if (!key.equals(rowKey(tableItems.get(i))))
+				continue;
+			var selection = table.getSelectionModel();
+			if (!toggle)
+				selection.clearAndSelect(i);
+			else if (selection.isSelected(i))
+				selection.clearSelection(i);
+			else
+				selection.select(i);
+			table.getFocusModel().focus(i);
+			if (selection.isSelected(i))
+				table.getProperties().put(TableSelectionKeeper.FX_ANCHOR_KEY,
+						new TablePosition<>(table, i, table.getColumns().getFirst()));
+			table.scrollTo(i);
+			return true;
+		}
+		return false;
+	}
+
+	private DirectoryNode chartNode(Entry entry) {
+		if (entry == null || displayedTableRoot == null)
+			return null;
+		if (entry.isDirectory())
+			return entry.dirNode().parent() == displayedTableRoot ? entry.dirNode() : null;
+		// A stale or differently deduplicated listing cannot identify members of a scan-time rollup.
+		return entry.staticSize() > 0 ? namedSectors.getOrDefault(entry.name(), consistentFiles ? smallerSector : null)
+				: null;
+	}
+
+	void rowHover(Entry entry) {
+		if (!Objects.equals(hoveredEntry, entry)) {
+			hoveredEntry = entry;
+			callbacks.highlightsChanged();
+		}
+	}
+
+	DirectoryNode hoveredNode() {
+		return chartNode(hoveredEntry);
+	}
+
+	Set<DirectoryNode> selectedNodes() {
+		if (selectedNodes == null) {
+			Set<DirectoryNode> nodes = new HashSet<>();
+			for (Entry entry : selectedItems()) {
+				DirectoryNode node = chartNode(entry);
+				if (node != null)
+					nodes.add(node);
+			}
+			selectedNodes = Set.copyOf(nodes);
+		}
+		return selectedNodes;
+	}
+
+	private void resetHighlights() {
+		folderSizes.clear();
+		displayedFiles = null;
+		hoveredEntry = null;
+		chartHoverKey.set(null);
+		namedSectors.clear();
+		smallerSector = null;
+		selectedNodes = null;
+	}
+
 	BorderPane headerBar() {
 		return headerBar;
 	}
 
 	DirectoryFileLoader fileLoader() {
 		return fileLoader;
+	}
+
+	boolean verifySurvivors(DirectoryNode parent) {
+		return parent != displayedTableRoot || verifySurvivors;
 	}
 
 	void selectAll() {
@@ -224,6 +347,7 @@ final class ContentsTablePane {
 	}
 
 	void resetForRescan() {
+		resetHighlights();
 		fileLoader.invalidate();
 		tableItems.clear();
 		clearSelection();
@@ -235,7 +359,11 @@ final class ContentsTablePane {
 	}
 
 	void refresh(DirectoryNode viewRoot, DirectoryNode scanRoot, DirectoryNode hiddenNode, long lastPermDeniedCount,
-			boolean physical) {
+			boolean physical, boolean scanning, boolean partial) {
+		this.partial = partial;
+		this.scanning = scanning;
+		if (viewRoot != displayedTableRoot || viewRoot == null)
+			resetHighlights();
 		if (viewRoot == null) {
 			tableItems.clear();
 			clearSelection();
@@ -248,11 +376,17 @@ final class ContentsTablePane {
 			return;
 		}
 		List<Entry> currentFiles = fileLoader.filesFor(viewRoot, physical, callbacks::filesLoaded);
+		shareTotal = viewRoot.totalBytes();
+		approximateShare = viewRoot.totalsApproximate();
+		consistentFiles = fileLoader.matchesScan(viewRoot);
+		verifySurvivors = partial || scanning || !consistentFiles || currentFiles.size() != viewRoot.directFileCount();
 		boolean selectOnArrival = displayedTableRoot == viewRoot && selectAllRoot == viewRoot;
 		// Synthetic Hidden nodes have no on-disk path; show the name instead and skip the
 		// file count (it's always 0 for synthetic).
 		String headerLeft = viewRoot.path() != null ? viewRoot.path().toString() : viewRoot.name();
-		String headerRight = viewRoot.path() != null ? "   " + viewRoot.totalFileCount() + " files" : "";
+		String headerRight = viewRoot.path() != null && !partial ? "   " + viewRoot.totalFileCount() + " files" : "";
+		if (partial)
+			headerRight += "   ·   Partial scan";
 		if (fileLoader.isLoading())
 			headerRight += "   ·   Loading files…";
 		else if (fileLoader.failed())
@@ -265,12 +399,25 @@ final class ContentsTablePane {
 			headerRight += "   ·   " + lastPermDeniedCount + " inaccessible";
 		}
 		rightHeader.setText("  " + headerLeft);
-		rightHeaderInfo.setText("  —  " + SizeFormat.format(viewRoot.totalBytes()) + headerRight);
+		rightHeaderInfo.setText("  —  " + SizeFormat.scannedSize(viewRoot.totalBytes(), partial && viewRoot.path() != null)
+				+ headerRight);
 		currentHeaderPath = viewRoot.path();
 		rightHeader.setCursor(currentHeaderPath != null ? Cursor.HAND : Cursor.DEFAULT);
 
 		// Synthetic sectors are for rendering only. File rows always come from the listing.
 		List<DirectoryNode> children = viewRoot.children();
+		List<DirectoryNode> sectors = scanning ? List.of() : fileLoader.sectorsFor(viewRoot);
+		namedSectors.clear();
+		smallerSector = null;
+		selectedNodes = null;
+		for (DirectoryNode node : sectors.isEmpty() ? children : sectors) {
+			if (!node.isFileSector())
+				continue;
+			if (node.path() == null)
+				smallerSector = node;
+			else
+				namedSectors.put(node.name(), node);
+		}
 		List<Entry> entries = new ArrayList<>(children.size() + currentFiles.size());
 		for (DirectoryNode c : children) {
 			if (c.isFileSector())
@@ -280,17 +427,31 @@ final class ContentsTablePane {
 		// The worker already sorted all files. Snapshot directory sizes so the comparator
 		// stays consistent under the parallel scanner's concurrent writers — currentSize() reads
 		// totalBytes() on directory entries, which can drift mid-sort.
-		IdentityHashMap<Entry, Long> entrySizes = new IdentityHashMap<>(entries.size());
+		folderSizes.clear();
 		for (Entry e : entries)
-			entrySizes.put(e, e.currentSize());
-		entries.sort((a, b) -> {
-			boolean aHidden = (a.dirNode() == hiddenNode);
-			boolean bHidden = (b.dirNode() == hiddenNode);
-			if (aHidden != bHidden)
-				return aHidden ? 1 : -1;
-			return Long.compare(entrySizes.get(b), entrySizes.get(a));
-		});
-		entries.addAll(currentFiles);
+			folderSizes.put(e.dirNode(), e.currentSize());
+		// Name order cannot change when the worker's immutable file list and the set
+		// of folder nodes are unchanged. Avoid a full locale sort at every live tick.
+		boolean keepNameOrder = currentFiles == displayedFiles && table.getSortOrder().size() == 1
+				&& table.getSortOrder().getFirst() == nameCol
+				&& tableItems.size() == entries.size() + currentFiles.size()
+				&& tableItems.stream().allMatch(e -> !e.isDirectory() || folderSizes.containsKey(e.dirNode()));
+		displayedFiles = currentFiles;
+		if (!keepNameOrder) {
+			if (table.getComparator() == null) {
+				entries.sort((a, b) -> {
+					boolean aHidden = (a.dirNode() == hiddenNode);
+					boolean bHidden = (b.dirNode() == hiddenNode);
+					if (aHidden != bHidden)
+						return aHidden ? 1 : -1;
+					return Long.compare(folderSizes.get(b.dirNode()), folderSizes.get(a.dirNode()));
+				});
+				entries.addAll(currentFiles);
+			} else {
+				entries.addAll(currentFiles);
+				entries.sort(table.getComparator());
+			}
+		}
 
 		if (viewRoot != displayedTableRoot) {
 			// File names only identify rows within one directory. Navigation must also
@@ -298,7 +459,11 @@ final class ContentsTablePane {
 			tableItems.setAll(entries);
 			clearSelection();
 			displayedTableRoot = viewRoot;
-		} else if (!sameOrder(tableItems, entries)) {
+		} else if (!keepNameOrder && !sameOrder(tableItems, entries)) {
+			if (hoveredEntry != null) {
+				Object key = rowKey(hoveredEntry);
+				hoveredEntry = entries.stream().filter(e -> rowKey(e).equals(key)).findFirst().orElse(null);
+			}
 			replaceTableItems(entries);
 		} else {
 			// Same items in same positions; force a cell repaint so live size and state
@@ -368,7 +533,6 @@ final class ContentsTablePane {
 						+ "-fx-text-fill: " + css(scheme.get().textPrimary()) + ";"
 						+ "-fx-table-cell-border-color: transparent;"));
 
-		TableColumn<Entry, String> nameCol = new TableColumn<>("Name");
 		nameCol.setCellValueFactory(d -> new SimpleStringProperty(d.getValue().name()));
 		nameCol.setPrefWidth(200);
 		nameCol.setCellFactory(col -> new TableCell<>() {
@@ -434,35 +598,23 @@ final class ContentsTablePane {
 			}
 		});
 
-		TableColumn<Entry, String> sizeCol = new TableColumn<>("Size");
-		sizeCol.setCellValueFactory(d -> new SimpleStringProperty(SizeFormat.format(d.getValue().currentSize())));
-		sizeCol.setPrefWidth(80);
-		sizeCol.setStyle("-fx-alignment: CENTER-RIGHT;");
-		sizeCol.setCellFactory(col -> new TableCell<>() {
-			@Override
-			protected void updateItem(String item, boolean empty) {
-				super.updateItem(item, empty);
-				if (empty || item == null) {
-					setText(null);
-					setStyle(CELL_TRANSPARENT_BG);
-				} else {
-					setText(item);
-					setStyle(CELL_TRANSPARENT_BG
-							+ "-fx-font-family: 'Consolas', 'Menlo', monospace; -fx-alignment: CENTER-RIGHT;");
-				}
-			}
-		});
-
-		table.getColumns().setAll(List.of(nameCol, sizeCol));
+		table.getColumns().setAll(List.of(nameCol, amountColumn(false), amountColumn(true)));
 		table.setColumnResizePolicy(TableView.CONSTRAINED_RESIZE_POLICY_SUBSEQUENT_COLUMNS);
 
 		// Row factory: alternates row tint (so populated rows match the empty alternation
 		// below them), highlights the selected row, gives directories a stronger tint so
 		// they read as a section, and drills into a directory when its row is clicked.
 		table.setRowFactory(tv -> new TableRow<>() {
+			private final InvalidationListener highlight = ignored -> applyRowStyle();
+
 			{
+				chartHoverKey.addListener(new WeakInvalidationListener(highlight));
 				selectedProperty().addListener((o, a, b) -> applyRowStyle());
-				hoverProperty().addListener((o, a, b) -> applyRowStyle());
+				hoverProperty().addListener((o, was, over) -> {
+					if (over || Objects.equals(hoveredEntry, getItem()))
+						rowHover(over ? getItem() : null);
+					applyRowStyle();
+				});
 				setOnMouseClicked(e -> {
 					// A single click only selects — folders included — so a Shift-range can start on
 					// any row and Ctrl (Cmd on macOS) can toggle it. Drilling into a folder from the
@@ -499,6 +651,8 @@ final class ContentsTablePane {
 			@Override
 			protected void updateItem(Entry item, boolean empty) {
 				super.updateItem(item, empty);
+				if (isHover())
+					rowHover(empty ? null : item);
 				applyRowStyle();
 			}
 
@@ -517,6 +671,8 @@ final class ContentsTablePane {
 				String bg;
 				if (isSelected()) {
 					bg = css(s.accent().deriveColor(0, 1.0, 1.0, 0.55));
+				} else if (isChartHovered(item)) {
+					bg = css(s.accent().deriveColor(0, 1.0, 1.0, 0.32));
 				} else if (isHover() && item != null) {
 					// Hover lands between selection and alternation in visual weight, so
 					// the user can see exactly which row a click would target without it
@@ -532,6 +688,50 @@ final class ContentsTablePane {
 				setStyle("-fx-background-color: " + bg + ";");
 			}
 		});
+	}
+
+	private long bytesFor(Entry entry) {
+		return entry.isDirectory() ? folderSizes.getOrDefault(entry.dirNode(), 0L) : entry.staticSize();
+	}
+
+	private Long shareBytes(Entry entry) {
+		if (scanning || partial || shareTotal <= 0 || !entry.isDirectory() && !consistentFiles)
+			return null;
+		long bytes = bytesFor(entry);
+		return bytes < 0 || bytes > shareTotal ? null : bytes;
+	}
+
+	String amountText(Entry entry, boolean share) {
+		if (!share)
+			return SizeFormat.scannedSize(bytesFor(entry), partial && entry.isDirectory() && entry.dirNode().path() != null);
+		Long bytes = shareBytes(entry);
+		return bytes == null ? "—" : SizeFormat.share(bytes, shareTotal, approximateShare);
+	}
+
+	private TableColumn<Entry, Entry> amountColumn(boolean share) {
+		TableColumn<Entry, Entry> column = new TableColumn<>(share ? "Share %" : "Size");
+		column.setPrefWidth(share ? 75 : 88);
+		column.setStyle("-fx-alignment: CENTER-RIGHT;");
+		column.setCellValueFactory(d -> new SimpleObjectProperty<>(d.getValue()));
+		// All rows share one denominator. Compare original bytes, never rounded or localized text.
+		// TableView reverses the whole comparison for descending order. Keep unavailable shares last.
+		column.setComparator(share ? (a, b) -> {
+			Long left = shareBytes(a), right = shareBytes(b);
+			if (left != null && right != null)
+				return left.compareTo(right);
+			int missing = Boolean.compare(left == null, right == null);
+			return column.getSortType() == TableColumn.SortType.DESCENDING ? -missing : missing;
+		} : Comparator.comparingLong(this::bytesFor));
+		column.setCellFactory(col -> new TableCell<>() {
+			@Override
+			protected void updateItem(Entry entry, boolean empty) {
+				super.updateItem(entry, empty);
+				setText(empty || entry == null ? null : amountText(entry, share));
+				setStyle(CELL_TRANSPARENT_BG
+						+ "-fx-font-family: 'Consolas', 'Menlo', monospace; -fx-alignment: CENTER-RIGHT;");
+			}
+		});
+		return column;
 	}
 
 	/** Identity of a row for matching across refreshes: the node for a folder, the name for a file. */

@@ -65,6 +65,7 @@ final class DeleteAccounting {
 		long sharedBytes;
 		int sharedCount;
 		boolean approximate;
+		boolean verifySurvivors;
 		// Start a listing only at the first shared Trash candidate. Earlier exact moves are already absent.
 		Listing before;
 		long exactAtListing;
@@ -76,10 +77,15 @@ final class DeleteAccounting {
 	private final FileInspector inspector;
 	private final boolean physical;
 	private final Map<DirectoryNode, Changes> parents = new HashMap<>();
+	private boolean directoryUnlink;
 
 	DeleteAccounting(FileInspector inspector, boolean physical) {
 		this.inspector = inspector;
 		this.physical = physical;
+	}
+
+	void directoryUnlinkAttempted() {
+		directoryUnlink = true;
 	}
 
 	ListedFile inspectForUnlink(Path file, BasicFileAttributes attrs) {
@@ -116,11 +122,17 @@ final class DeleteAccounting {
 			return;
 		Changes changes = parents.computeIfAbsent(item.parentNode(), ignored -> new Changes());
 		changes.names.add(item.path().getFileName().toString());
+		changes.verifySurvivors |= item.verifySurvivors();
 		if (probe == null) {
 			changes.approximate = true;
 			return;
 		}
 		if (probe.isExactFor(physical)) {
+			// Even a matching listing can become stale while the item waits in the tray.
+			if (probe.bytes() != item.sizeAtStaging()) {
+				changes.verifySurvivors = true;
+				changes.approximate = true;
+			}
 			changes.exactBytes = add(changes.exactBytes, probe.bytes());
 			changes.exactCount++;
 		} else if (trash && changes.before != null) {
@@ -133,6 +145,9 @@ final class DeleteAccounting {
 
 	Map<DirectoryNode, Delta> finish() {
 		Map<DirectoryNode, Delta> result = new HashMap<>();
+		// An unlink in another directory can make a previously uncharged link look exact.
+		// Preserve the cheap path for an ordinary single file and same-directory link pairs.
+		boolean crossDirectory = directoryUnlink || parents.size() > 1;
 		parents.forEach((parent, changes) -> {
 			if (changes.names.isEmpty())
 				return;
@@ -141,23 +156,34 @@ final class DeleteAccounting {
 			// Only individual probes determine sharing. Bulk listings may label every file
 			// approximate. Even an empty parent cannot rule out a link/clone in another folder.
 			boolean approximate = changes.approximate || changes.sharedCount > 0;
-			if (changes.sharedCount > 0) {
-				Listing after = list(parent);
-				if (after != null) {
-					// Recycle Bin moves preserve link counts. A duplicate can inherit the charge of a
-					// moved sibling. Never attribute an earlier exact move or a survivor to that sibling.
-					long exactSinceListing = bytes - changes.exactAtListing;
-					long drop = Math.max(0L, changes.before.bytes - after.bytes) - exactSinceListing;
-					long room = Math.max(0L, parent.ownBytes() - after.bytes) - bytes;
-					long shared = Math.max(0L, Math.min(changes.sharedBytes, Math.min(drop, room)));
-					bytes += shared;
-					// The listing counts names, the scanner may count IDs. A zero-byte survivor
-					// can also be a real empty file. Keep the lower bound on removals.
-					int remaining = Math.max(0, parent.directFileCount() - count - after.count);
-					if (shared > 0 || after.count == 0 || changes.sharedBytes == 0)
-						count += Math.min(changes.sharedCount, Math.min(remaining,
-								Math.max(0, changes.before.count - after.count)));
-				}
+			DirectoryNode root = parent;
+			while (root.parent() != null)
+				root = root.parent();
+			boolean verify = count > 0 && (changes.verifySurvivors || crossDirectory || root.totalsApproximate());
+			Listing after = verify || changes.sharedCount > 0 ? list(parent) : null;
+			if (changes.sharedCount > 0 && after != null) {
+				// Recycle Bin moves preserve link counts. A duplicate can inherit the charge of a
+				// moved sibling. Never attribute an earlier exact move or a survivor to that sibling.
+				long exactSinceListing = bytes - changes.exactAtListing;
+				long drop = Math.max(0L, changes.before.bytes - after.bytes) - exactSinceListing;
+				long room = Math.max(0L, parent.ownBytes() - after.bytes) - bytes;
+				long shared = Math.max(0L, Math.min(changes.sharedBytes, Math.min(drop, room)));
+				bytes += shared;
+				// The listing counts names, the scanner may count IDs. A zero-byte survivor
+				// can also be a real empty file. Keep the lower bound on removals.
+				int remaining = Math.max(0, parent.directFileCount() - count - after.count);
+				if (shared > 0 || after.count == 0 || changes.sharedBytes == 0)
+					count += Math.min(changes.sharedCount, Math.min(remaining,
+							Math.max(0, changes.before.count - after.count)));
+			}
+			if (verify) {
+				// The scan may never have charged this name. Never take a surviving file's
+				// bytes or count. An unreadable listing cannot substantiate any deduction.
+				long room = after == null ? 0L : Math.max(0L, parent.ownBytes() - after.bytes);
+				int slots = after == null ? 0 : Math.max(0, parent.directFileCount() - after.count);
+				approximate |= after == null || bytes > room || count > slots;
+				bytes = Math.min(bytes, room);
+				count = Math.min(count, slots);
 			}
 			result.put(parent, new Delta(changes.names, bytes, count, approximate));
 		});
@@ -172,7 +198,7 @@ final class DeleteAccounting {
 				bytes = add(bytes, file.bytes());
 			return new Listing(bytes, files.size());
 		} catch (IOException | RuntimeException e) {
-			LOG.log(Level.WARNING, "Cannot reconcile shared files for a Trash move", e);
+			LOG.log(Level.WARNING, "Cannot reconcile remaining files after deletion", e);
 			return null;
 		}
 	}

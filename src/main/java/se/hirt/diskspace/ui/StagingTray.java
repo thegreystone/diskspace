@@ -90,6 +90,7 @@ final class StagingTray {
 	private boolean shiftHeldOnDeletePress;
 	private volatile boolean deleting;
 	private boolean scanning;
+	private boolean partial;
 
 	StagingTray(
 			Capabilities.Trash trash,
@@ -154,6 +155,11 @@ final class StagingTray {
 			updateFooter();
 	}
 
+	void setPartial(boolean partial) {
+		this.partial = partial;
+		refreshLive();
+	}
+
 	boolean isEmpty() {
 		return stagedItems.isEmpty();
 	}
@@ -216,11 +222,18 @@ final class StagingTray {
 		stagedItems.add(candidate);
 	}
 
-	void updateFooter() {
+	String stagedSize() {
 		long total = 0;
-		for (StagedItem si : stagedItems)
+		for (StagedItem si : stagedItems) {
+			if (partial && si.isDirectory())
+				return "Size unknown";
 			total += si.currentSize();
-		stagingFooterLabel.setText(stagedItems.size() + " items · " + SizeFormat.format(total)
+		}
+		return SizeFormat.format(total);
+	}
+
+	void updateFooter() {
+		stagingFooterLabel.setText(stagedItems.size() + " items · " + stagedSize()
 				+ (scanning ? " · Waiting for scan to finish" : ""));
 	}
 
@@ -241,11 +254,11 @@ final class StagingTray {
 		List<StagedItem> batch = List.copyOf(stagedItems);
 		boolean useTrash = !forcePermanent && canMoveToTrash();
 		String trashLabel = trashName();
-		long total = 0;
-		for (StagedItem si : stagedItems)
-			total += si.currentSize();
 
 		StringBuilder body = new StringBuilder();
+		if (partial && batch.stream().anyMatch(StagedItem::isDirectory))
+			body.append("The scan is incomplete. This includes all contents of each staged folder, "
+					+ "even files that were never scanned.\n\n");
 		int shown = Math.min(stagedItems.size(), 10);
 		for (int i = 0; i < shown; i++) {
 			body.append(stagedItems.get(i).displayPath()).append('\n');
@@ -255,7 +268,7 @@ final class StagingTray {
 		}
 
 		int count = stagedItems.size();
-		String countStr = count + " item" + (count == 1 ? "" : "s") + " (" + SizeFormat.format(total) + ")";
+		String countStr = count + " item" + (count == 1 ? "" : "s") + " (" + stagedSize() + ")";
 
 		Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
 		alert.setTitle(useTrash ? "Move to " + trashLabel : "Delete permanently");
@@ -368,7 +381,8 @@ final class StagingTray {
 		});
 
 		TableColumn<StagedItem, String> sizeCol = new TableColumn<>("Size");
-		sizeCol.setCellValueFactory(d -> new SimpleStringProperty(SizeFormat.format(d.getValue().currentSize())));
+		sizeCol.setCellValueFactory(d -> new SimpleStringProperty(partial && d.getValue().isDirectory()
+				? "Unknown" : SizeFormat.format(d.getValue().currentSize())));
 		sizeCol.setPrefWidth(80);
 		sizeCol.setStyle("-fx-alignment: CENTER-RIGHT;");
 		sizeCol.setCellFactory(col -> new TableCell<>() {

@@ -317,6 +317,7 @@ public final class SunburstVisualization implements Visualization {
 				double frac = size / (double) total;
 				double childSweep = sweepDeg * frac;
 				if (childSweep < MIN_VISIBLE_SWEEP_DEG || childSweep < minSweepFromPixels) {
+					retainHighlight(child, depth, a, childSweep, ctx, out);
 					a += childSweep;
 					continue;
 				}
@@ -344,6 +345,7 @@ public final class SunburstVisualization implements Visualization {
 			double frac = s.size / (double) total;
 			double childSweep = sweepDeg * frac;
 			if (childSweep < MIN_VISIBLE_SWEEP_DEG || childSweep < minSweepFromPixels) {
+				retainHighlight(s.node, depth, a, childSweep, ctx, out);
 				a += childSweep;
 				continue;
 			}
@@ -351,6 +353,15 @@ public final class SunburstVisualization implements Visualization {
 			layoutChildrenInto(s.node, depth + 1, a, childSweep, out, normalW, thinW, ctx);
 			a += childSweep;
 		}
+	}
+
+	/** Draw a thin marker at the true angle of a linked row, without creating a larger hit target.
+	 * Keep bulk selections from disabling culling across a very wide tree. */
+	private void retainHighlight(DirectoryNode node, int depth, double angle, double sweep, RenderContext ctx,
+			Map<DirectoryNode, Layout> out) {
+		if (sweep > 0 && node.parent() == ctx.viewRoot()
+				&& (node == ctx.hoverNode() || ctx.selectedNodes().size() <= 256 && ctx.isSelected(node)))
+			out.put(node, new Layout(depth, angle, sweep, host.scheme().accent()));
 	}
 
 	// ---- drawing --------------------------------------------------------
@@ -361,15 +372,17 @@ public final class SunburstVisualization implements Visualization {
 		// Render outer rings first so any anti-aliasing edges are overdrawn cleanly by the inner rings.
 		List<Map.Entry<DirectoryNode, Layout>> entries = new ArrayList<>(layout.entrySet());
 		entries.sort((a, b) -> Double.compare(b.getValue().depth(), a.getValue().depth()));
+		List<Layout> accents = new ArrayList<>();
 
 		for (Map.Entry<DirectoryNode, Layout> entry : entries) {
 			DirectoryNode node = entry.getKey();
 			Layout l = entry.getValue();
-			if (l.sweepDeg() < MIN_VISIBLE_SWEEP_DEG)
-				continue;
-
 			double r1 = ringInnerR(l.depth(), normalW, thinW);
 			double r2 = ringInnerR(l.depth() + 1, normalW, thinW);
+			if (isSubpixel(l, r2)) {
+				accents.add(l);
+				continue;
+			}
 
 			Color base = l.color();
 			double alpha = node.isDone() ? 1.0 : 0.45;
@@ -382,6 +395,8 @@ public final class SunburstVisualization implements Visualization {
 			}
 			Color fill = (alpha >= 1.0) ? base : new Color(base.getRed(), base.getGreen(), base.getBlue(), alpha);
 			drawAnnularSector(g, cx, cy, r1, r2, l.startDeg(), l.sweepDeg(), fill);
+			if (ctx.isSelected(node))
+				accents.add(l);
 			sectors.add(new SectorRect(node, (int) l.depth(), l.startDeg(), l.sweepDeg(), r1, r2, false));
 		}
 
@@ -423,6 +438,29 @@ public final class SunburstVisualization implements Visualization {
 				sectors.add(new SectorRect(null, 1, freeStart, freeSweep, r1, r2, false));
 			}
 		}
+
+		// Adjacent sectors (including Free and Other) must never paint over a selection.
+		if (!accents.isEmpty()) {
+			g.setStroke(host.scheme().accent());
+			g.setLineWidth(2.5);
+			g.setLineCap(StrokeLineCap.BUTT);
+			for (Layout l : accents) {
+				double r1 = ringInnerR(l.depth(), normalW, thinW);
+				double r2 = ringInnerR(l.depth() + 1, normalW, thinW);
+				if (isSubpixel(l, r2)) {
+					double angle = Math.toRadians(l.startDeg() + l.sweepDeg() / 2);
+					g.strokeLine(cx + r1 * Math.cos(angle), cy - r1 * Math.sin(angle),
+							cx + r2 * Math.cos(angle), cy - r2 * Math.sin(angle));
+				} else {
+					annularPath(g, cx, cy, r1, r2, l.startDeg(), l.sweepDeg());
+					g.stroke();
+				}
+			}
+		}
+	}
+
+	private static boolean isSubpixel(Layout l, double outerRadius) {
+		return l.sweepDeg() < MIN_VISIBLE_SWEEP_DEG || Math.toRadians(l.sweepDeg()) * outerRadius < 1;
 	}
 
 	private void drawAnimatedFrame(
@@ -497,20 +535,24 @@ public final class SunburstVisualization implements Visualization {
 	private void drawAnnularSector(
 			GraphicsContext g, double cx, double cy, double r1, double r2, double startDeg,
 			double sweepDeg, Color fill) {
+		g.setFill(fill);
+		annularPath(g, cx, cy, r1, r2, startDeg, sweepDeg);
+		g.fill();
+		g.setStroke(host.scheme().background());
+		g.setLineWidth(0.8);
+		g.stroke();
+	}
+
+	private static void annularPath(GraphicsContext g, double cx, double cy, double r1, double r2,
+			double startDeg, double sweepDeg) {
 		double a1 = Math.toRadians(startDeg);
 		double a2 = Math.toRadians(startDeg + sweepDeg);
-		g.setFill(fill);
 		g.beginPath();
 		g.moveTo(cx + r2 * Math.cos(a1), cy - r2 * Math.sin(a1));
 		g.arc(cx, cy, r2, r2, startDeg, sweepDeg);
 		g.lineTo(cx + r1 * Math.cos(a2), cy - r1 * Math.sin(a2));
 		g.arc(cx, cy, r1, r1, startDeg + sweepDeg, -sweepDeg);
 		g.closePath();
-		g.fill();
-
-		g.setStroke(host.scheme().background());
-		g.setLineWidth(0.8);
-		g.stroke();
 	}
 
 	private void drawHub(GraphicsContext g, double cx, double cy, RenderContext ctx) {
@@ -548,7 +590,7 @@ public final class SunburstVisualization implements Visualization {
 				subtitle = hs.subtitle() != null ? hs.subtitle() : (ctx.progressFiles() + " files");
 			} else {
 				title = (focus == scanRoot) ? target.displayName() : focus.name();
-				subtitle = SizeFormat.format(focus.totalBytes());
+				subtitle = ctx.sizeWithShare(focus);
 			}
 		}
 

@@ -156,8 +156,15 @@ class DirectoryFileLoaderTest {
 		assertEquals(301, rows.size());
 		assertEquals("file300", rows.getFirst().name());
 		assertEquals(0, rows.getLast().staticSize());
+		DirectoryNode rollup = onFxThread(() -> {
+			var current = loader.sectorsFor(root).getLast();
+			loader.reload(Set.of());
+			return current;
+		});
+		load(loader, false);
 		onFxThread(() -> {
 			var sectors = loader.sectorsFor(root);
+			assertSame(rollup, sectors.getLast());
 			assertEquals(257, sectors.size());
 			assertEquals(root.path().resolve("file300"), sectors.getFirst().path());
 			assertEquals("file45", sectors.get(255).name());

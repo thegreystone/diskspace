@@ -40,7 +40,10 @@ import se.hirt.diskspace.ui.SizeFormat;
 import se.hirt.diskspace.ui.VoronoiLayout;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Voronoi (weighted power-diagram) treemap visualization. Renders the directory tree as a circular partition whose
@@ -96,6 +99,8 @@ public final class VoronoiVisualization implements Visualization {
 	private DirectoryNode lastViewRoot;
 	private double lastW, lastH;
 	private List<TreemapItem> lastItems = List.of();
+	/** Membership belongs to the cached top-level layout. Hover and selection never change its geometry. */
+	private final Set<DirectoryNode> groupedNodes = new HashSet<>();
 
 	// ---- animation state ------------------------------------------------
 
@@ -140,6 +145,7 @@ public final class VoronoiVisualization implements Visualization {
 		animDrillNode = null;
 		lastViewRoot = null;
 		lastItems = List.of();
+		groupedNodes.clear();
 		cellHits = List.of();
 	}
 
@@ -276,17 +282,27 @@ public final class VoronoiVisualization implements Visualization {
 			drawSubCells(g, hit);
 		for (CellHit hit : cellHits)
 			drawCellStroke(g, hit);
-		DirectoryNode hoverNode = ctx.hoverNode();
-		if (hoverNode != null) {
-			for (CellHit hit : cellHits) {
-				if (hit.node() == hoverNode) {
-					drawCellHover(g, hit);
-					break;
-				}
-			}
+		boolean missingHighlight = false;
+		for (CellHit hit : cellHits) {
+			boolean linked = hit.smaller() ? groupHighlighted(ctx)
+					: hit.node() != null && (hit.node() == ctx.hoverNode() || ctx.isSelected(hit.node()));
+			if (!linked)
+				continue;
+			if (hit.polygon().size() < 3)
+				missingHighlight = true;
+			else
+				drawCellHover(g, hit);
 		}
 		for (CellHit hit : cellHits)
 			drawCellLabel(g, hit, ctx);
+		// A site can vanish during weighted balancing. Never point to an unrelated neighbour.
+		if (missingHighlight)
+			drawCaption(g, w, h - 26, "Some highlighted items have no visible cell");
+	}
+
+	private boolean groupHighlighted(RenderContext ctx) {
+		return ctx.hoverNode() != null && groupedNodes.contains(ctx.hoverNode())
+				|| !Collections.disjoint(groupedNodes, ctx.selectedNodes());
 	}
 
 	private void drawVoronoiAnimated(GraphicsContext g, double w, double h, RenderContext ctx) {
@@ -303,10 +319,7 @@ public final class VoronoiVisualization implements Visualization {
 		long totalBytes = 0;
 		for (TreemapItem it : items)
 			totalBytes += Math.max(0, it.bytes());
-		if (items.isEmpty() || totalBytes <= 0)
-			return;
-
-		if (animNewCells == null) {
+		if (animNewCells == null && !items.isEmpty() && totalBytes > 0) {
 			animNewCells = computeLayout(items, cx, cy, radius, totalBytes);
 			cellHits = animNewCells;
 			lastViewRoot = viewRoot;
@@ -317,6 +330,10 @@ public final class VoronoiVisualization implements Visualization {
 
 		double elapsed = System.nanoTime() - animStartNanos;
 		double rawT = Math.min(1.0, elapsed / (double) ANIM_DURATION_NANOS);
+		// A small directory may have no sectors until its asynchronous listing arrives.
+		// The first half needs only the old cells. Hold its final frame while waiting.
+		if (animNewCells == null || animNewCells.isEmpty())
+			rawT = Math.min(rawT, 0.5);
 
 		g.setStroke(host.scheme().background().brighter());
 		g.setLineWidth(1.0);
@@ -584,7 +601,8 @@ public final class VoronoiVisualization implements Visualization {
 		// single "Smaller" cell carrying the summed bytes. Without this, drilling into a folder with ~50k
 		// direct children stalls the UI thread for minutes (see JFR profile diskspace-fixed.jfr).
 		// Sorting and aggregation must leave the cached input in tree order.
-		items = aggregateSmaller(new ArrayList<>(items), TOP_LEVEL_MAX_SITES);
+		groupedNodes.clear();
+		items = aggregateSmaller(new ArrayList<>(items), TOP_LEVEL_MAX_SITES, groupedNodes);
 		items.sort((a, b) -> Long.compare(b.bytes(), a.bytes()));
 		double[] weights = new double[items.size()];
 		for (int i = 0; i < items.size(); i++)
@@ -786,7 +804,12 @@ public final class VoronoiVisualization implements Visualization {
 		} else {
 			return;
 		}
-		String text = truncate(name, 60) + "  —  " + SizeFormat.format(bytes);
+		String text = truncate(name, 60) + "  —  "
+				+ (hoverNode == null ? SizeFormat.format(bytes) : ctx.sizeWithShare(hoverNode));
+		drawCaption(g, w, h, text);
+	}
+
+	private void drawCaption(GraphicsContext g, double w, double h, String text) {
 		g.setFont(Font.font("Segoe UI", 11));
 		double pad = 8;
 		double textW = Math.min(w - 24, 6.5 * text.length() + 2 * pad);
@@ -887,6 +910,11 @@ public final class VoronoiVisualization implements Visualization {
 	 * Sorts the input in place when it exceeds the cap.
 	 */
 	static List<TreemapItem> aggregateSmaller(List<TreemapItem> items, int maxSites) {
+		return aggregateSmaller(items, maxSites, null);
+	}
+
+	private static List<TreemapItem> aggregateSmaller(
+			List<TreemapItem> items, int maxSites, Set<DirectoryNode> grouped) {
 		if (items.size() <= maxSites)
 			return items;
 		items.sort((a, b) -> Long.compare(b.bytes(), a.bytes()));
@@ -903,6 +931,8 @@ public final class VoronoiVisualization implements Visualization {
 			if (kept.size() < maxSites - 1) {
 				kept.add(item);
 			} else {
+				if (grouped != null && item.node() != null)
+					grouped.add(item.node());
 				aggregatedBytes += item.bytes();
 				aggregatedCount++;
 			}

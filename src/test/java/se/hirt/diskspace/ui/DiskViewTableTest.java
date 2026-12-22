@@ -30,10 +30,13 @@ package se.hirt.diskspace.ui;
 
 import javafx.application.Platform;
 import javafx.scene.control.Label;
+import javafx.scene.control.TableColumn;
 import javafx.scene.control.TablePosition;
 import javafx.scene.control.TableView;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
+import javafx.scene.input.MouseButton;
+import javafx.scene.input.MouseEvent;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -293,6 +296,248 @@ class DiskViewTableTest {
 			}
 			return null;
 		});
+	}
+
+	@Test
+	void chartAndTableLinkSelectionAndHoverWithoutChangingTheStagedSet() throws Exception {
+		Path file = Files.write(tempDir.resolve("large"), new byte[40]);
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir)) {
+				DirectoryNode dir = f.root.addChild("dir", tempDir.resolve("dir"));
+				DirectoryNode nested = dir.addChild("nested", dir.path().resolve("nested"));
+				nested.addFile(60);
+				f.root.addFile(40);
+				f.view.refreshTable();
+				FxTestSupport.awaitFiles(f.view);
+				var pane = f.view.contentsPane();
+				var sector = pane.fileLoader().sectorsFor(f.root).getFirst();
+				assertEquals(file, sector.path());
+				Entry folderRow = f.table.getItems().getFirst();
+				Entry fileRow = f.table.getItems().getLast();
+				assertEquals(String.format("%.1f%%", 60.0), pane.amountText(folderRow, true));
+				assertEquals(String.format("%.1f%%", 40.0), pane.amountText(fileRow, true));
+
+				f.select("dir", "large");
+				assertEquals(Set.of(dir, sector), pane.selectedNodes());
+				pane.rowHover(fileRow);
+				assertSame(sector, pane.hoveredNode());
+				pane.rowHover(null);
+				pane.chartHover(nested);
+				assertTrue(pane.isChartHovered(folderRow));
+				assertFalse(pane.isChartHovered(fileRow));
+				pane.chartHover(sector);
+				assertTrue(pane.isChartHovered(fileRow));
+				assertEquals(2, f.table.getSelectionModel().getSelectedItems().size());
+				f.select("dir");
+				f.view.activateChartNode(sector, false);
+				assertEquals(List.of(fileRow), f.table.getSelectionModel().getSelectedItems());
+				var anchor = (TablePosition<?, ?>) f.table.getProperties().get(TableSelectionKeeper.FX_ANCHOR_KEY);
+				assertEquals(1, anchor.getRow());
+				f.view.activateChartNode(nested, true);
+				assertEquals(List.of(fileRow), f.table.getSelectionModel().getSelectedItems(),
+						"Ctrl-click on a nested sector must not select its enclosing folder");
+				f.view.activateChartNode(dir, true);
+				assertEquals(Set.of(dir, sector), pane.selectedNodes());
+				f.view.activateChartNode(sector, true);
+				assertEquals(Set.of(dir), pane.selectedNodes());
+				assertTrue(f.view.stagingTray().isEmpty());
+
+				pane.rowHover(fileRow);
+				f.navigate(dir);
+				assertNull(pane.hoveredNode());
+				assertFalse(pane.isChartHovered(fileRow));
+				assertTrue(pane.selectedNodes().isEmpty());
+				assertEquals("100%", pane.amountText(f.table.getItems().getFirst(), true));
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void shareColumnRequiresMatchingFileTotalsButPreservesFolderShares() throws Exception {
+		Files.write(tempDir.resolve("a"), new byte[4096]);
+		Path duplicate = Files.write(tempDir.resolve("b"), new byte[4096]);
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir)) {
+				f.root.addFile(4096); // Two listed names for one scanned charge.
+				f.root.addChild("folder", tempDir.resolve("folder")).addFile(4096);
+				f.view.refreshTable();
+				FxTestSupport.awaitFiles(f.view);
+				var pane = f.view.contentsPane();
+				assertFalse(pane.fileLoader().matchesScan(f.root));
+				assertEquals(String.format("%.1f%%", 50.0), pane.amountText(pane.items().getFirst(), true));
+				assertEquals("—", pane.amountText(pane.items().get(1), true));
+				assertEquals("—", pane.amountText(pane.items().get(2), true));
+				f.table.getSortOrder().add(f.table.getColumns().get(2));
+				assertTrue(pane.items().getFirst().isDirectory());
+				f.table.getColumns().get(2).setSortType(TableColumn.SortType.DESCENDING);
+				assertTrue(pane.items().getFirst().isDirectory());
+				f.view.refreshTable();
+				assertTrue(pane.items().getFirst().isDirectory());
+				assertTrue(pane.verifySurvivors(f.root));
+				f.select("b");
+				f.view.handleDeleteKey();
+				assertTrue(f.view.stagingTray().items().getFirst().verifySurvivors());
+				f.view.handleDeleteKey();
+				Files.delete(duplicate);
+				f.view.invalidateListedFiles();
+				f.view.refreshTable();
+				assertEquals("—", pane.amountText(pane.items().getLast(), true));
+				FxTestSupport.awaitFiles(f.view);
+				assertTrue(pane.fileLoader().matchesScan(f.root));
+				assertFalse(pane.verifySurvivors(f.root));
+				assertEquals(String.format("%.1f%%", 50.0), pane.amountText(pane.items().getLast(), true));
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void chartIgnoresContextMenuAndModifiedNavigationGestures() {
+		assertTrue(DiskView.isChartClick(click(false, false, false, false, false), true));
+		assertTrue(DiskView.isChartClick(click(false, true, false, false, false), false));
+		assertTrue(DiskView.isChartClick(click(false, false, false, true, false), true));
+		assertFalse(DiskView.isChartClick(click(false, true, false, false, false), true));
+		assertFalse(DiskView.isChartClick(click(true, false, false, false, false), false));
+		assertFalse(DiskView.isChartClick(click(false, false, true, false, false), false));
+		assertFalse(DiskView.isChartClick(click(false, false, false, false, true), false));
+	}
+
+	private static MouseEvent click(boolean shift, boolean ctrl, boolean alt, boolean meta, boolean popup) {
+		return new MouseEvent(MouseEvent.MOUSE_CLICKED, 0, 0, 0, 0, MouseButton.PRIMARY, 1, shift, ctrl, alt, meta,
+				false, false, false, false, popup, true, null);
+	}
+
+	@Test
+	void hoverFollowsRowKeyAcrossReorderingAndClearsOnRemoval() throws Exception {
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir)) {
+				DirectoryNode a = f.root.addChild("a", tempDir.resolve("a"));
+				a.addFile(20);
+				DirectoryNode b = f.root.addChild("b", tempDir.resolve("b"));
+				b.addFile(10);
+				f.view.refreshTable();
+				var pane = f.view.contentsPane();
+				pane.rowHover(pane.items().getFirst());
+				b.addFile(20);
+				f.view.refreshTable();
+				assertSame(a, pane.hoveredNode());
+				f.table.getSortOrder().add(f.table.getColumns().getFirst());
+				f.view.refreshTable();
+				assertSame(a, pane.items().getFirst().dirNode());
+				f.root.removeChild(a);
+				f.view.refreshTable();
+				assertNull(pane.hoveredNode());
+				assertSame(b, pane.items().getFirst().dirNode());
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void stagingAFolderDimsItsDescendantsAndDeleteCanToggleItBack() throws Exception {
+		Path directory = Files.createDirectory(tempDir.resolve("folder"));
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir)) {
+				var folder = f.root.addChild("folder", directory);
+				var child = folder.addChild("child", directory.resolve("child"));
+				child.addFile(20);
+				f.navigate(folder);
+				f.view.handleDeleteKey();
+				assertTrue(f.view.isNodeStaged(folder));
+				assertTrue(f.view.isNodeStaged(child));
+				assertFalse(f.view.isNodeStaged(f.root));
+				f.view.handleDeleteKey();
+				assertFalse(f.view.isNodeStaged(child));
+				assertTrue(f.view.stagingTray().isEmpty());
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void movedNumericColumnsStillResortWhenFolderSizesChange() throws Exception {
+		onFxThread(() -> {
+			for (int index : List.of(1, 2)) {
+				try (Fixture f = new Fixture(tempDir)) {
+					var a = f.root.addChild("a", tempDir.resolve("a"));
+					var b = f.root.addChild("b", tempDir.resolve("b"));
+					a.addFile(30);
+					b.addFile(10);
+					f.view.refreshTable();
+					FxTestSupport.awaitFiles(f.view);
+					var columns = f.table.getColumns();
+					var numeric = columns.remove(index);
+					columns.addFirst(numeric);
+					numeric.setSortType(TableColumn.SortType.DESCENDING);
+					f.table.getSortOrder().add(numeric);
+					assertSame(a, f.table.getItems().getFirst().dirNode());
+					b.addFile(50);
+					f.view.refreshTable();
+					assertSame(b, f.table.getItems().getFirst().dirNode());
+				}
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void numericShareSortSurvivesReloadAndApproximateMarker() throws Exception {
+		for (int size : List.of(9, 80, 11))
+			Files.write(tempDir.resolve("f" + size), new byte[size]);
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir)) {
+				for (int size : List.of(9, 80, 11))
+					f.root.addFile(size);
+				f.view.refreshTable();
+				FxTestSupport.awaitFiles(f.view);
+				var pane = f.view.contentsPane();
+				f.table.getSortOrder().add(f.table.getColumns().get(2));
+				assertEquals(List.of("f9", "f11", "f80"), pane.items().stream().map(Entry::name).toList());
+				f.root.markTotalsApproximate();
+				f.view.invalidateListedFiles();
+				f.view.refreshTable();
+				assertEquals("—", pane.amountText(pane.items().getFirst(), true));
+				FxTestSupport.awaitFiles(f.view);
+				assertEquals(List.of("f9", "f11", "f80"), pane.items().stream().map(Entry::name).toList());
+				assertTrue(pane.amountText(pane.items().getFirst(), true).startsWith("≈"));
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void rollupHoverHighlightsOnlyGroupedRowsAndCannotSelectThem() throws Exception {
+		for (int i = 0; i < 260; i++)
+			Files.write(tempDir.resolve("item" + i), new byte[1]);
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir)) {
+				for (int i = 0; i < 260; i++)
+					f.root.addFile(1);
+				f.view.refreshTable();
+				FxTestSupport.awaitFiles(f.view);
+				var pane = f.view.contentsPane();
+				DirectoryNode group = pane.fileLoader().sectorsFor(f.root).getLast();
+				assertNull(group.path());
+				pane.chartHover(group);
+				assertEquals(4L, pane.items().stream().filter(pane::isChartHovered).count());
+				f.view.activateChartNode(group, true);
+				assertTrue(pane.selectedItems().isEmpty());
+				pane.rowHover(pane.items().getLast());
+				assertSame(group, pane.hoveredNode());
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void shareHandlesEmptyIncompleteAndApproximateTotalsWithoutOverflow() {
+		assertEquals("—", SizeFormat.share(0, 0, false));
+		assertEquals("—", SizeFormat.share(20, 10, false));
+		assertEquals("0%", SizeFormat.share(0, Long.MAX_VALUE, false));
+		assertEquals(String.format("<%.1f%%", 0.1), SizeFormat.share(1, Long.MAX_VALUE, false));
+		assertEquals(String.format("≈%.1f%%", 50.0), SizeFormat.share(Long.MAX_VALUE / 2, Long.MAX_VALUE, true));
+		assertEquals(String.format(">%.1f%%", 99.9), SizeFormat.share(Long.MAX_VALUE - 1, Long.MAX_VALUE, false));
 	}
 
 	@Test

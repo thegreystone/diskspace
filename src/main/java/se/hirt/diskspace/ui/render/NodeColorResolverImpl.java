@@ -109,6 +109,13 @@ public final class NodeColorResolverImpl implements NodeColorResolver {
 		topLevelPaletteIdx.clear();
 	}
 
+	@Override
+	public void onTreeMutated() {
+		colorCache.clear();
+		finalizedTopLevels.clear();
+		topLevelPaletteIdx.keySet().retainAll(scanRoot == null ? Set.of() : Set.copyOf(scanRoot.children()));
+	}
+
 	/**
 	 * Per-tick maintenance for live scans. Detect any top-level folder that just transitioned to {@code DONE} and drop
 	 * its descendants' cached colours so the next render derives them against the now-final sort order. The top-level

@@ -74,7 +74,13 @@ final class DeleteWorker {
 			Path path,
 			long sizeAtStaging,
 			DirectoryNode dirNode,
-			DirectoryNode parentNode) {
+			DirectoryNode parentNode,
+			boolean verifySurvivors) {
+
+		StagedItem(boolean isDirectory, Path path, long sizeAtStaging, DirectoryNode dirNode, DirectoryNode parentNode) {
+			// Without a matching listing at staging, the scanned charge of a file is unknown.
+			this(isDirectory, path, sizeAtStaging, dirNode, parentNode, !isDirectory);
+		}
 
 		long currentSize() {
 			return isDirectory && dirNode != null ? dirNode.totalBytes() : sizeAtStaging;
@@ -175,6 +181,9 @@ final class DeleteWorker {
 					probe = accounting.beforeTrash(si);
 					trash.moveToTrash(raw);
 				} else {
+					// A recursive operation may unlink siblings of staged files even if it later fails.
+					if (si.isDirectory())
+						accounting.directoryUnlinkAttempted();
 					probe = deleteRecursive(si, inspector, mounts, mountPoints, windowsPathRules, accounting);
 				}
 				deleted.add(si);
