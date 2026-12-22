@@ -28,8 +28,10 @@
  */
 package se.hirt.diskspace.ui;
 
+import javafx.animation.PauseTransition;
 import javafx.scene.canvas.Canvas;
 import javafx.scene.image.PixelFormat;
+import javafx.util.Duration;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import se.hirt.diskspace.model.DirectoryNode;
@@ -37,6 +39,7 @@ import se.hirt.diskspace.model.StorageProfile;
 import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.scan.Scanner;
 import se.hirt.diskspace.ui.render.HeatmapVisualization;
+import se.hirt.diskspace.ui.render.HitResult;
 import se.hirt.diskspace.ui.render.NodeColorResolver;
 import se.hirt.diskspace.ui.render.NodeColorResolverImpl;
 import se.hirt.diskspace.ui.render.RenderContext;
@@ -50,6 +53,8 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -95,7 +100,7 @@ class DeletionLayoutTest {
 		Volume target = new Volume("root", "test", root.path(), 1000, 500, 500, "test",
 				StorageProfile.UNKNOWN, volumeRoot);
 		return new RenderContext(root, root, null, hover, false, false, false, false, target,
-				false, 0, 0, "", Scanner.HubState.DEFAULT, sectors, selected, false);
+				false, 0, 0, "", Scanner.HubState.DEFAULT, sectors, selected, false, false);
 	}
 
 	@Test
@@ -253,7 +258,7 @@ class DeletionLayoutTest {
 		var listed = new DirectoryNode(root, "Smaller files (2)", null);
 		listed.markFileSector();
 		var ctx = new RenderContext(root, root, hidden, null, false, false, false, false, context(false).target(),
-				false, 0, 0, "", Scanner.HubState.DEFAULT, List.of(listed), Set.of(), true);
+				false, 0, 0, "", Scanner.HubState.DEFAULT, List.of(listed), Set.of(), true, false);
 		assertTrue(ctx.incomplete(scanned));
 		assertTrue(ctx.incomplete(root));
 		assertFalse(ctx.incomplete(hidden));
@@ -277,25 +282,122 @@ class DeletionLayoutTest {
 
 	@Test
 	void voronoiKeepsDrillInVisibleWhileTheLeafListingLoads() throws Exception {
-		onFxThread(() -> {
-			var leaf = root.addChild("leaf", root.path().resolve("leaf"));
-			leaf.addFile(100);
-			leaf.markDone();
-			var chart = new VoronoiVisualization();
-			chart.attach(host);
-			try {
-				var ctx = context(false);
-				chartPixels(chart, ctx);
-				chart.viewRootChanged(root, leaf);
-				var pending = new RenderContext(root, leaf, null, null, false, false, false, false, ctx.target(),
-						false, 0, 0, "", Scanner.HubState.DEFAULT, List.of(), Set.of(), false);
-				int[] frame = chartPixels(chart, pending);
-				assertNotEquals(frame[0], frame[288 * 540 + 270], "the expanded cell must cover the disk centre");
-			} finally {
+		var leaf = root.addChild("leaf", root.path().resolve("leaf"));
+		leaf.addFile(100);
+		leaf.markDone();
+		var file = new DirectoryNode(leaf, "small", leaf.path().resolve("small"));
+		file.addSyntheticBytes(100);
+		file.markFileSector();
+		file.markDone();
+		var pending = leafContext(leaf, List.of(), true);
+		var loaded = leafContext(leaf, List.of(file), false);
+		// Failed and genuinely empty listings both finish without sectors.
+		var empty = leafContext(leaf, List.of(), false);
+		var charts = onFxThread(() -> List.of(new VoronoiVisualization(), new VoronoiVisualization(),
+				new VoronoiVisualization()));
+		try {
+			onFxThread(() -> {
+				for (var chart : charts) {
+					chart.attach(host);
+					chartPixels(chart, context(false));
+					chart.viewRootChanged(root, leaf);
+					chartPixels(chart, pending);
+				}
+				return null;
+			});
+			waitPastAnimationDuration();
+			onFxThread(() -> {
+				for (var chart : charts) {
+					assertTrue(chart.isAnimating(), "a pending listing must hold the transition past 350 ms");
+					assertTrue(chart.isWaitingForFiles());
+					int[] frame = chartPixels(chart, pending);
+					assertNotEquals(frame[0], frame[288 * 540 + 270], "the expanded cell must cover the disk centre");
+					if (chart == charts.getLast()) {
+						// Breadcrumb or Esc leaves the folder before its listing completes.
+						chart.viewRootChanged(leaf, root);
+						assertFalse(chart.isWaitingForFiles());
+						assertFalse(chart.isAnimating());
+						assertEquals(HitResult.Special.NONE, chart.hitTest(270, 288));
+						continue;
+					}
+					var result = chart == charts.getFirst() ? loaded : empty;
+					chart.refreshAnimationTarget(540, 540, result);
+					chartPixels(chart, result);
+					assertTrue(chart.isAnimating(), "the second half must still run");
+				}
+				return null;
+			});
+			waitPastAnimationDuration();
+			onFxThread(() -> {
+				for (var chart : charts)
+					assertFalse(chart.isAnimating());
+				chartPixels(charts.getFirst(), loaded);
+				chartPixels(charts.get(1), empty);
+				assertEquals(1, charts.getFirst().lastRenderSiteCount());
+				assertEquals(0, charts.get(1).lastRenderSiteCount());
+				return null;
+			});
+		} finally {
+			onFxThread(() -> {
+				charts.forEach(VoronoiVisualization::shutdown);
+				return null;
+			});
+		}
+	}
+
+	@Test
+	void groupedFolderWithoutASourcePolygonShowsLoadingUntilItsListingArrives() throws Exception {
+		for (int i = 129; i > 1; i--)
+			root.addChild("folder" + i, root.path().resolve("folder" + i)).addFile(i);
+		var leaf = root.addChild("smallest", root.path().resolve("smallest"));
+		leaf.addFile(1);
+		var pending = leafContext(leaf, List.of(), true);
+		var empty = leafContext(leaf, List.of(), false);
+		var chart = onFxThread(() -> {
+			var grouped = new VoronoiVisualization();
+			grouped.attach(host);
+			chartPixels(grouped, context(false));
+			grouped.viewRootChanged(root, leaf);
+			chartPixels(grouped, pending);
+			return grouped;
+		});
+		try {
+			waitPastAnimationDuration();
+			onFxThread(() -> {
+				assertFalse(chart.isAnimating());
+				assertEquals(HitResult.Special.NONE, chart.hitTest(270, 288));
+				int[] loading = chartPixels(chart, pending);
+				assertTrue(Arrays.stream(loading).anyMatch(pixel -> pixel != loading[0]), "loading label is visible");
+				assertFalse(Arrays.equals(loading, chartPixels(chart, empty)), "an empty result replaces loading");
+				var file = new DirectoryNode(leaf, "a", leaf.path().resolve("a"));
+				file.addSyntheticBytes(1);
+				file.markFileSector();
+				chartPixels(chart, leafContext(leaf, List.of(file), false));
+				assertEquals(new HitResult.OnNode(file), chart.hitTest(270, 288));
+				return null;
+			});
+		} finally {
+			onFxThread(() -> {
 				chart.shutdown();
-			}
+				return null;
+			});
+		}
+	}
+
+	private RenderContext leafContext(DirectoryNode leaf, List<DirectoryNode> files, boolean loading) {
+		return new RenderContext(root, leaf, null, null, false, false, false, false, context(false).target(),
+				false, 0, 0, "", Scanner.HubState.DEFAULT, files, Set.of(), false, loading);
+	}
+
+	private static void waitPastAnimationDuration() throws Exception {
+		var done = new CountDownLatch(1);
+		onFxThread(() -> {
+			var timer = new PauseTransition(Duration.millis(500));
+			timer.setOnFinished(event -> done.countDown());
+			timer.play();
 			return null;
 		});
+		assertTrue(done.await(5, TimeUnit.SECONDS), "JavaFX animation pulses did not run");
 	}
 
 	@Test

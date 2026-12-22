@@ -447,10 +447,16 @@ public final class MacCapabilities {
 					if (count < 0) {
 						if (useCmnext && firstBatch) {
 							// Retry once without FSOPT_ATTR_CMN_EXTENDED regardless of errno (which Substrate VM's
-							// TO_NATIVE safepoint slow path does not preserve); genuine errors fail the retry too.
+							// TO_NATIVE safepoint slow path does not preserve).
 							useCmnext = false;
 							cloneStateUnknown = true;
 							continue;
+						}
+						// Some mounts don't implement bulk listing at all. Close the descriptor
+						// before falling back. Never hide a failure after a successful batch.
+						if (firstBatch) {
+							delegateToFallback = true;
+							break;
 						}
 						throw toIoException(dir, "getattrlistbulk", -count);
 					}

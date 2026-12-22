@@ -105,6 +105,7 @@ public final class VoronoiVisualization implements Visualization {
 	// ---- animation state ------------------------------------------------
 
 	private boolean animating;
+	private boolean waitingForFiles;
 	private long animStartNanos;
 	/** Polygons from the layout immediately before the drill. */
 	private List<CellHit> animOldCells = List.of();
@@ -116,7 +117,11 @@ public final class VoronoiVisualization implements Visualization {
 	private final AnimationTimer animTimer = new AnimationTimer() {
 		@Override
 		public void handle(long now) {
-			if (now - animStartNanos >= ANIM_DURATION_NANOS) {
+			if (waitingForFiles && now - animStartNanos >= ANIM_DURATION_NANOS / 2) {
+				// Hold the expanded cell without repainting an identical frame on every pulse.
+				// The listing callback requests a redraw even when the listing fails.
+				stop();
+			} else if (now - animStartNanos >= ANIM_DURATION_NANOS) {
 				animating = false;
 				stop();
 			}
@@ -134,12 +139,12 @@ public final class VoronoiVisualization implements Visualization {
 	public void shutdown() {
 		animTimer.stop();
 		animating = false;
+		waitingForFiles = false;
 	}
 
 	@Override
 	public void layoutWillChange() {
-		animTimer.stop();
-		animating = false;
+		shutdown();
 		animOldCells = List.of();
 		animNewCells = null;
 		animDrillNode = null;
@@ -154,9 +159,25 @@ public final class VoronoiVisualization implements Visualization {
 		return animating;
 	}
 
+	/** Breadcrumbs can leave this view even when a slow listing has paused the transition. */
+	public boolean isWaitingForFiles() {
+		return waitingForFiles;
+	}
+
 	@Override
 	public void refreshAnimationTarget(double width, double height, RenderContext ctx) {
 		animNewCells = null;
+		if (!ctx.filesLoading())
+			resumeAfterListing();
+	}
+
+	private void resumeAfterListing() {
+		if (!waitingForFiles)
+			return;
+		waitingForFiles = false;
+		// Keep elapsed time for a fast listing, or give the new cells the entire second half.
+		animStartNanos = Math.max(animStartNanos, System.nanoTime() - ANIM_DURATION_NANOS / 2);
+		animTimer.start();
 	}
 
 	/**
@@ -178,7 +199,13 @@ public final class VoronoiVisualization implements Visualization {
 
 	@Override
 	public void viewRootChanged(DirectoryNode previous, DirectoryNode current) {
+		if (waitingForFiles) {
+			// The held polygon belongs to the old parent. It cannot seed another drill.
+			layoutWillChange();
+			return;
+		}
 		if (previous == null || current == null || previous == current || cellHits.isEmpty()) {
+			shutdown();
 			lastViewRoot = null;
 			return;
 		}
@@ -258,7 +285,7 @@ public final class VoronoiVisualization implements Visualization {
 			totalBytes += Math.max(0, it.bytes());
 		if (items.isEmpty() || totalBytes <= 0) {
 			layoutWillChange();
-			drawCenterText(g, w / 2.0, cy, ctx.scanning() ? "Scanning…" : "Empty");
+			drawCenterText(g, w / 2.0, cy, ctx.scanning() ? "Scanning…" : ctx.filesLoading() ? "Loading files…" : "Empty");
 			return;
 		}
 
@@ -328,17 +355,6 @@ public final class VoronoiVisualization implements Visualization {
 			lastItems = items;
 		}
 
-		double elapsed = System.nanoTime() - animStartNanos;
-		double rawT = Math.min(1.0, elapsed / (double) ANIM_DURATION_NANOS);
-		// A small directory may have no sectors until its asynchronous listing arrives.
-		// The first half needs only the old cells. Hold its final frame while waiting.
-		if (animNewCells == null || animNewCells.isEmpty())
-			rawT = Math.min(rawT, 0.5);
-
-		g.setStroke(host.scheme().background().brighter());
-		g.setLineWidth(1.0);
-		g.strokeOval(cx - radius, cy - radius, 2 * radius, 2 * radius);
-
 		// Find the old polygon for the cell that was drilled into (may be null for drill-out).
 		List<VoronoiLayout.Pt> drillOldPoly = null;
 		for (CellHit hit : animOldCells) {
@@ -348,6 +364,25 @@ public final class VoronoiVisualization implements Visualization {
 			}
 		}
 		boolean drillIn = drillOldPoly != null && drillOldPoly.size() >= 3;
+
+		boolean noTarget = animNewCells == null || animNewCells.isEmpty();
+		if (noTarget && !ctx.scanning() && ctx.filesLoading()) {
+			// A table row can belong to the Smaller group or have no polygon. Fading
+			// the parent as for a drill-out would leave a blank disk while I/O waits.
+			if (!drillIn) {
+				drawVoronoi(g, w, h, ctx);
+				return;
+			}
+			waitingForFiles = true;
+		} else {
+			resumeAfterListing();
+		}
+		double elapsed = System.nanoTime() - animStartNanos;
+		double rawT = Math.min(noTarget ? 0.5 : 1.0, elapsed / ANIM_DURATION_NANOS);
+
+		g.setStroke(host.scheme().background().brighter());
+		g.setLineWidth(1.0);
+		g.strokeOval(cx - radius, cy - radius, 2 * radius, 2 * radius);
 
 		if (drillIn) {
 			drawDrillIn(g, ctx, rawT, cx, cy, radius, drillOldPoly);

@@ -790,7 +790,7 @@ public final class DiskView {
 				hoveringFreeSpace, hoveringUnaccounted, hideFreeSpace, displayVolume, scanning,
 				p.files(), p.bytes(), p.path(), hub,
 				scanning ? List.of() : contentsPane.fileLoader().sectorsFor(viewRoot),
-				contentsPane.selectedNodes(), state.partial);
+				contentsPane.selectedNodes(), state.partial, contentsPane.fileLoader().isLoading());
 	}
 
 	/**
@@ -872,8 +872,7 @@ public final class DiskView {
 	 * modifier-free keys only — chords belong to focused controls.
 	 */
 	public void dispatchTopLevelKey(KeyEvent e) {
-		// Esc always closes the topmost overlay (license > about > help) before falling
-		// through to "show help if nothing is open". Users always have a way out.
+		// Overlays take precedence. A pending Voronoi drill can also be abandoned with Esc.
 		if (e.getCode() == KeyCode.ESCAPE) {
 			if (licenseOverlay != null && licenseOverlay.isVisible()) {
 				emitUserAction("Esc", "close-license");
@@ -881,6 +880,10 @@ public final class DiskView {
 			} else if (aboutOverlay != null && aboutOverlay.isVisible()) {
 				emitUserAction("Esc", "close-about");
 				toggleAbout();
+			} else if (!helpOverlay.isVisible() && currentVisualization == voronoi && voronoi.isWaitingForFiles()
+					&& viewRoot != null && viewRoot != scanRoot && viewRoot.parent() != null) {
+				emitUserAction("Esc", "drill-out");
+				navigateUpTo(viewRoot.parent());
 			} else {
 				emitUserAction("Esc", "toggle-help");
 				toggleHelp();
@@ -1753,6 +1756,8 @@ public final class DiskView {
 		// Cancel any in-flight animation on the outgoing visualisation; the new one draws statically (or kicks
 		// off its own animation if it wants to).
 		sunburst.cancelAnimation();
+		if (currentVisualization == voronoi && voronoi.isAnimating())
+			voronoi.layoutWillChange();
 		currentVisualization = switch (currentMode) {
 			case SUNBURST -> sunburst;
 			case HEATMAP -> heatmap;
@@ -2106,7 +2111,8 @@ public final class DiskView {
 			l.setOnMouseEntered(e -> l.setStyle(crumbStyle(false, true)));
 			l.setOnMouseExited(e -> l.setStyle(crumbStyle(false, false)));
 			l.setOnMouseClicked(e -> {
-				if (e.getButton() == MouseButton.PRIMARY && !currentVisualization.isAnimating())
+				if (e.getButton() == MouseButton.PRIMARY && (!currentVisualization.isAnimating()
+						|| currentVisualization == voronoi && voronoi.isWaitingForFiles()))
 					navigateUpTo(node);
 			});
 		}

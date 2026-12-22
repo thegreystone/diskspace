@@ -80,12 +80,15 @@ import java.util.Set;
  * 		chart nodes corresponding to selected table rows
  * @param partial
  * 		whether the scan stopped or failed before every folder could be counted
+ * @param filesLoading
+ * 		whether the current folder's file listing is still in flight
  */
 public record RenderContext(DirectoryNode scanRoot, DirectoryNode viewRoot, DirectoryNode hiddenNode,
                             DirectoryNode hoverNode, boolean hoveringHub, boolean hoveringFreeSpace,
                             boolean hoveringUnaccounted, boolean hideFreeSpace, Volume target, boolean scanning,
                             long progressFiles, long progressBytes, String progressPath, Scanner.HubState hubState,
-                            List<DirectoryNode> fileSectors, Set<DirectoryNode> selectedNodes, boolean partial) {
+                            List<DirectoryNode> fileSectors, Set<DirectoryNode> selectedNodes, boolean partial,
+                            boolean filesLoading) {
 	public RenderContext {
 		fileSectors = List.copyOf(fileSectors);
 		selectedNodes = Set.copyOf(selectedNodes);

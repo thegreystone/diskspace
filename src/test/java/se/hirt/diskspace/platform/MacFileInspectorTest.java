@@ -423,6 +423,45 @@ class MacFileInspectorTest {
 	}
 
 	@Test
+	void firstBulkFailureClosesBeforeFallbackWithOrWithoutExtendedRetry() throws IOException {
+		for (boolean physical : List.of(false, true)) {
+			FakeBridge bridge = new FakeBridge("apfs");
+			bridge.failExtendedWithErrno = Darwin.ENOTSUP;
+			bridge.bulkErrnoOnBatchIndex = physical ? 1 : 0;
+			bridge.bulkErrno = Darwin.EIO;
+			var expected = List.of(new ListedFile("ordinary", 123, Accounting.SHARED_OR_APPROXIMATE));
+			var fallback = new FileInspector() {
+				@Override
+				public List<ListedFile> listFiles(Path dir, boolean preferPhysicalSize) {
+					assertEquals(List.of(42), bridge.closedFds);
+					assertEquals(tempDir, dir);
+					assertEquals(physical, preferPhysicalSize);
+					return expected;
+				}
+
+				@Override
+				public DeleteClassification classifyForPermanentDelete(
+						Path root, FileStore store, long dev, Set<Path> mounts, Path entry, BasicFileAttributes attrs) {
+					throw new AssertionError("Unexpected delete classification");
+				}
+			};
+			assertEquals(expected, new MacFileInspector(bridge, fallback).listFiles(tempDir, physical));
+			assertEquals(physical ? 2 : 1, bridge.bulkNonEintrCallIndex);
+			assertEquals(List.of(42), bridge.closedFds);
+		}
+	}
+
+	@Test
+	void unsupportedBulkListingPropagatesFallbackFailure() {
+		FakeBridge bridge = new FakeBridge("fusefs");
+		bridge.bulkErrnoOnBatchIndex = 0;
+		bridge.bulkErrno = Darwin.ENOTSUP;
+		var inspector = new MacFileInspector(bridge, DefaultFileInspector.INSTANCE);
+		assertThrows(NoSuchFileException.class, () -> inspector.listFiles(tempDir.resolve("missing"), true));
+		assertEquals(List.of(42), bridge.closedFds);
+	}
+
+	@Test
 	void crossBatchHardlinkDedupAndLaterBatchErrorPropagation() throws IOException {
 		// Hardlink dedup across two separate getattrlistbulk batches:
 		FakeBridge twoBatches = new FakeBridge("apfs");
