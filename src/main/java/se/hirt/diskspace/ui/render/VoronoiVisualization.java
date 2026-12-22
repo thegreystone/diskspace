@@ -40,7 +40,10 @@ import se.hirt.diskspace.ui.SizeFormat;
 import se.hirt.diskspace.ui.VoronoiLayout;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Voronoi (weighted power-diagram) treemap visualization. Renders the directory tree as a circular partition whose
@@ -95,12 +98,14 @@ public final class VoronoiVisualization implements Visualization {
 	/** Layout cache invalidation keys. */
 	private DirectoryNode lastViewRoot;
 	private double lastW, lastH;
-	private long lastTotalBytes;
-	private boolean lastHideFreeSpace;
+	private List<TreemapItem> lastItems = List.of();
+	/** Membership belongs to the cached top-level layout. Hover and selection never change its geometry. */
+	private final Set<DirectoryNode> groupedNodes = new HashSet<>();
 
 	// ---- animation state ------------------------------------------------
 
 	private boolean animating;
+	private boolean waitingForFiles;
 	private long animStartNanos;
 	/** Polygons from the layout immediately before the drill. */
 	private List<CellHit> animOldCells = List.of();
@@ -112,7 +117,11 @@ public final class VoronoiVisualization implements Visualization {
 	private final AnimationTimer animTimer = new AnimationTimer() {
 		@Override
 		public void handle(long now) {
-			if (now - animStartNanos >= ANIM_DURATION_NANOS) {
+			if (waitingForFiles && now - animStartNanos >= ANIM_DURATION_NANOS / 2) {
+				// Hold the expanded cell without repainting an identical frame on every pulse.
+				// The listing callback requests a redraw even when the listing fails.
+				stop();
+			} else if (now - animStartNanos >= ANIM_DURATION_NANOS) {
 				animating = false;
 				stop();
 			}
@@ -130,11 +139,45 @@ public final class VoronoiVisualization implements Visualization {
 	public void shutdown() {
 		animTimer.stop();
 		animating = false;
+		waitingForFiles = false;
+	}
+
+	@Override
+	public void layoutWillChange() {
+		shutdown();
+		animOldCells = List.of();
+		animNewCells = null;
+		animDrillNode = null;
+		lastViewRoot = null;
+		lastItems = List.of();
+		groupedNodes.clear();
+		cellHits = List.of();
 	}
 
 	@Override
 	public boolean isAnimating() {
 		return animating;
+	}
+
+	/** Breadcrumbs can leave this view even when a slow listing has paused the transition. */
+	public boolean isWaitingForFiles() {
+		return waitingForFiles;
+	}
+
+	@Override
+	public void refreshAnimationTarget(double width, double height, RenderContext ctx) {
+		animNewCells = null;
+		if (!ctx.filesLoading())
+			resumeAfterListing();
+	}
+
+	private void resumeAfterListing() {
+		if (!waitingForFiles)
+			return;
+		waitingForFiles = false;
+		// Keep elapsed time for a fast listing, or give the new cells the entire second half.
+		animStartNanos = Math.max(animStartNanos, System.nanoTime() - ANIM_DURATION_NANOS / 2);
+		animTimer.start();
 	}
 
 	/**
@@ -156,7 +199,13 @@ public final class VoronoiVisualization implements Visualization {
 
 	@Override
 	public void viewRootChanged(DirectoryNode previous, DirectoryNode current) {
+		if (waitingForFiles) {
+			// The held polygon belongs to the old parent. It cannot seed another drill.
+			layoutWillChange();
+			return;
+		}
 		if (previous == null || current == null || previous == current || cellHits.isEmpty()) {
+			shutdown();
 			lastViewRoot = null;
 			return;
 		}
@@ -235,20 +284,19 @@ public final class VoronoiVisualization implements Visualization {
 		for (TreemapItem it : items)
 			totalBytes += Math.max(0, it.bytes());
 		if (items.isEmpty() || totalBytes <= 0) {
-			drawCenterText(g, w / 2.0, cy, ctx.scanning() ? "Scanning…" : "Empty");
+			layoutWillChange();
+			drawCenterText(g, w / 2.0, cy, ctx.scanning() ? "Scanning…" : ctx.filesLoading() ? "Loading files…" : "Empty");
 			return;
 		}
 
-		// Key the cache on the sum of individual item bytes, not the root total.
-		// viewRoot.totalBytes() stays constant when dedup or streaming redistributes bytes
-		// across children; itemsBytesSum catches those per-item changes.
-		if (viewRoot != lastViewRoot || w != lastW || h != lastH || totalBytes != lastTotalBytes || ctx.hideFreeSpace() != lastHideFreeSpace) {
+		// Scanned + Other + Free can stay constant when an entire child disappears.
+		if (viewRoot != lastViewRoot || w != lastW || h != lastH || !items.equals(lastItems)) {
+			animNewCells = null;
 			cellHits = computeLayout(items, cx, cy, radius, totalBytes);
 			lastViewRoot = viewRoot;
 			lastW = w;
 			lastH = h;
-			lastTotalBytes = totalBytes;
-			lastHideFreeSpace = ctx.hideFreeSpace();
+			lastItems = items;
 		}
 
 		g.setStroke(host.scheme().background().brighter());
@@ -261,17 +309,27 @@ public final class VoronoiVisualization implements Visualization {
 			drawSubCells(g, hit);
 		for (CellHit hit : cellHits)
 			drawCellStroke(g, hit);
-		DirectoryNode hoverNode = ctx.hoverNode();
-		if (hoverNode != null) {
-			for (CellHit hit : cellHits) {
-				if (hit.node() == hoverNode) {
-					drawCellHover(g, hit);
-					break;
-				}
-			}
+		boolean missingHighlight = false;
+		for (CellHit hit : cellHits) {
+			boolean linked = hit.smaller() ? groupHighlighted(ctx)
+					: hit.node() != null && (hit.node() == ctx.hoverNode() || ctx.isSelected(hit.node()));
+			if (!linked)
+				continue;
+			if (hit.polygon().size() < 3)
+				missingHighlight = true;
+			else
+				drawCellHover(g, hit);
 		}
 		for (CellHit hit : cellHits)
 			drawCellLabel(g, hit, ctx);
+		// A site can vanish during weighted balancing. Never point to an unrelated neighbour.
+		if (missingHighlight)
+			drawCaption(g, w, h - 26, "Some highlighted items have no visible cell");
+	}
+
+	private boolean groupHighlighted(RenderContext ctx) {
+		return ctx.hoverNode() != null && groupedNodes.contains(ctx.hoverNode())
+				|| !Collections.disjoint(groupedNodes, ctx.selectedNodes());
 	}
 
 	private void drawVoronoiAnimated(GraphicsContext g, double w, double h, RenderContext ctx) {
@@ -288,25 +346,14 @@ public final class VoronoiVisualization implements Visualization {
 		long totalBytes = 0;
 		for (TreemapItem it : items)
 			totalBytes += Math.max(0, it.bytes());
-		if (items.isEmpty() || totalBytes <= 0)
-			return;
-
-		if (animNewCells == null) {
+		if (animNewCells == null && !items.isEmpty() && totalBytes > 0) {
 			animNewCells = computeLayout(items, cx, cy, radius, totalBytes);
 			cellHits = animNewCells;
 			lastViewRoot = viewRoot;
 			lastW = w;
 			lastH = h;
-			lastTotalBytes = totalBytes;
-			lastHideFreeSpace = ctx.hideFreeSpace();
+			lastItems = items;
 		}
-
-		double elapsed = System.nanoTime() - animStartNanos;
-		double rawT = Math.min(1.0, elapsed / (double) ANIM_DURATION_NANOS);
-
-		g.setStroke(host.scheme().background().brighter());
-		g.setLineWidth(1.0);
-		g.strokeOval(cx - radius, cy - radius, 2 * radius, 2 * radius);
 
 		// Find the old polygon for the cell that was drilled into (may be null for drill-out).
 		List<VoronoiLayout.Pt> drillOldPoly = null;
@@ -317,6 +364,25 @@ public final class VoronoiVisualization implements Visualization {
 			}
 		}
 		boolean drillIn = drillOldPoly != null && drillOldPoly.size() >= 3;
+
+		boolean noTarget = animNewCells == null || animNewCells.isEmpty();
+		if (noTarget && !ctx.scanning() && ctx.filesLoading()) {
+			// A table row can belong to the Smaller group or have no polygon. Fading
+			// the parent as for a drill-out would leave a blank disk while I/O waits.
+			if (!drillIn) {
+				drawVoronoi(g, w, h, ctx);
+				return;
+			}
+			waitingForFiles = true;
+		} else {
+			resumeAfterListing();
+		}
+		double elapsed = System.nanoTime() - animStartNanos;
+		double rawT = Math.min(noTarget ? 0.5 : 1.0, elapsed / ANIM_DURATION_NANOS);
+
+		g.setStroke(host.scheme().background().brighter());
+		g.setLineWidth(1.0);
+		g.strokeOval(cx - radius, cy - radius, 2 * radius, 2 * radius);
 
 		if (drillIn) {
 			drawDrillIn(g, ctx, rawT, cx, cy, radius, drillOldPoly);
@@ -569,7 +635,9 @@ public final class VoronoiVisualization implements Visualization {
 		// Cap top-level cell count before handing to the O(n²) weighted Voronoi: extras roll up into a
 		// single "Smaller" cell carrying the summed bytes. Without this, drilling into a folder with ~50k
 		// direct children stalls the UI thread for minutes (see JFR profile diskspace-fixed.jfr).
-		items = aggregateSmaller(items, TOP_LEVEL_MAX_SITES);
+		// Sorting and aggregation must leave the cached input in tree order.
+		groupedNodes.clear();
+		items = aggregateSmaller(new ArrayList<>(items), TOP_LEVEL_MAX_SITES, groupedNodes);
 		items.sort((a, b) -> Long.compare(b.bytes(), a.bytes()));
 		double[] weights = new double[items.size()];
 		for (int i = 0; i < items.size(); i++)
@@ -771,7 +839,12 @@ public final class VoronoiVisualization implements Visualization {
 		} else {
 			return;
 		}
-		String text = truncate(name, 60) + "  —  " + SizeFormat.format(bytes);
+		String text = truncate(name, 60) + "  —  "
+				+ (hoverNode == null ? SizeFormat.format(bytes) : ctx.sizeWithShare(hoverNode));
+		drawCaption(g, w, h, text);
+	}
+
+	private void drawCaption(GraphicsContext g, double w, double h, String text) {
 		g.setFont(Font.font("Segoe UI", 11));
 		double pad = 8;
 		double textW = Math.min(w - 24, 6.5 * text.length() + 2 * pad);
@@ -788,13 +861,12 @@ public final class VoronoiVisualization implements Visualization {
 
 	private List<TreemapItem> buildTopLevelTreemapItems(RenderContext ctx) {
 		DirectoryNode viewRoot = ctx.viewRoot();
-		NodeColorResolver colors = host.colors();
 		List<TreemapItem> items = new ArrayList<>();
-		for (DirectoryNode child : viewRoot.children()) {
+		for (DirectoryNode child : ctx.childrenOf(viewRoot)) {
 			if (child.totalBytes() > 0)
 				items.add(new TreemapItem(child, child.totalBytes(), false, false));
 		}
-		if (viewRoot == ctx.scanRoot() && ctx.target().totalBytes() > 0) {
+		if (ctx.target().volumeRoot() && viewRoot == ctx.scanRoot() && ctx.target().totalBytes() > 0) {
 			long unaccounted = Math.max(0L, ctx.target().usedBytes() - viewRoot.totalBytes());
 			if (unaccounted > 0)
 				items.add(new TreemapItem(null, unaccounted, true, false));
@@ -856,8 +928,8 @@ public final class VoronoiVisualization implements Visualization {
 		}
 	}
 
-	private record TreemapItem(DirectoryNode node, long bytes, boolean unaccounted, boolean freeSpace, boolean smaller,
-	                           int aggregatedChildCount) {
+	record TreemapItem(DirectoryNode node, long bytes, boolean unaccounted, boolean freeSpace, boolean smaller,
+	                   int aggregatedChildCount) {
 		/**
 		 * Convenience constructor for the historical 4-arg shape; defaults {@code smaller} and the aggregate count to
 		 * zero.
@@ -868,25 +940,35 @@ public final class VoronoiVisualization implements Visualization {
 	}
 
 	/**
-	 * Caps a list of treemap items to {@code maxSites} by keeping the (max−1) largest and rolling everything else into
-	 * a single trailing {@code smaller} item carrying the summed bytes and the count of rolled-up siblings. Returns the
-	 * original list unchanged when it already fits. Mutates the input by sorting it descending by bytes — caller
-	 * doesn't reuse it afterwards. Sites that are special (free space, unaccounted) are kept as-is and counted toward
-	 * the cap; aggregation only collapses real children whose individual bytes are too small to be worth a dedicated
-	 * cell.
+	 * Reserve the special sites and a single rollup before choosing the largest real entries.
+	 * A custom limit smaller than those mandatory sites is raised just enough to fit them.
+	 * Sorts the input in place when it exceeds the cap.
 	 */
-	private static List<TreemapItem> aggregateSmaller(List<TreemapItem> items, int maxSites) {
+	static List<TreemapItem> aggregateSmaller(List<TreemapItem> items, int maxSites) {
+		return aggregateSmaller(items, maxSites, null);
+	}
+
+	private static List<TreemapItem> aggregateSmaller(
+			List<TreemapItem> items, int maxSites, Set<DirectoryNode> grouped) {
 		if (items.size() <= maxSites)
 			return items;
 		items.sort((a, b) -> Long.compare(b.bytes(), a.bytes()));
 		List<TreemapItem> kept = new ArrayList<>(maxSites);
+		for (TreemapItem item : items) {
+			if (item.freeSpace() || item.unaccounted())
+				kept.add(item);
+		}
 		long aggregatedBytes = 0;
 		int aggregatedCount = 0;
-		for (int i = 0; i < items.size(); i++) {
-			if (i < maxSites - 1) {
-				kept.add(items.get(i));
+		for (TreemapItem item : items) {
+			if (item.freeSpace() || item.unaccounted())
+				continue;
+			if (kept.size() < maxSites - 1) {
+				kept.add(item);
 			} else {
-				aggregatedBytes += items.get(i).bytes();
+				if (grouped != null && item.node() != null)
+					grouped.add(item.node());
+				aggregatedBytes += item.bytes();
 				aggregatedCount++;
 			}
 		}

@@ -32,6 +32,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -80,6 +81,7 @@ public final class DirectoryNode {
 	 * render in the sunburst but clicking them drills to the containing directory rather than into the leaf itself.
 	 */
 	private volatile boolean fileSector;
+	private volatile boolean totalsApproximate;
 
 	/**
 	 * Mutable child list. All access — read or write — must hold {@link #childrenLock}. Reads expose a fresh snapshot
@@ -217,21 +219,87 @@ public final class DirectoryNode {
 		}
 	}
 
-	/** Reverses {@link #addFile} after a file at this dir is deleted on disk. */
-	public void removeFile(long size) {
-		ownBytes.addAndGet(-size);
+	/** File sectors duplicate data owned by their parent and never contribute a second count. */
+	public int directFileCount() {
+		synchronized (childrenLock) {
+			int direct = totalFileCount();
+			for (DirectoryNode child : children) {
+				if (!child.fileSector)
+					direct = Math.max(0, direct - child.totalFileCount());
+			}
+			return direct;
+		}
+	}
+
+	public boolean totalsApproximate() {
+		return totalsApproximate;
+	}
+
+	/** A new scan builds a fresh tree and clears this warning. */
+	public void markTotalsApproximate() {
+		for (DirectoryNode n = this; n != null && !n.totalsApproximate; n = n.parent)
+			n.totalsApproximate = true;
+	}
+
+	/**
+	 * Apply a completed batch once per parent, only after the scan and sector injection finish.
+	 * A named sector may disappear with no byte delta
+	 * (another hardlink still exists). File sectors only represent bytes already counted here.
+	 */
+	public void removeDeletedFiles(Set<String> names, long bytes, int count, long sectorThreshold) {
+		synchronized (childrenLock) {
+			int directCount = directFileCount();
+			largeFiles.removeIf(file -> names.contains(file.name()));
+			long available = ownBytes();
+			for (FileRecord file : largeFiles)
+				available = Math.max(0L, available - file.size());
+			long removed = Math.min(Math.max(0L, bytes), available);
+			ownBytes.addAndGet(-removed);
+			long smaller = available - removed;
+			smallerFilesBytes.set(smaller);
+			children.removeIf(child -> child.fileSector && child.path != null && names.contains(child.name));
+			DirectoryNode aggregate = null;
+			for (DirectoryNode child : children) {
+				if (child.fileSector && child.path == null) {
+					aggregate = child;
+					break;
+				}
+			}
+			if (smaller >= sectorThreshold) {
+				if (aggregate == null) {
+					aggregate = addChild("Smaller files", null);
+					aggregate.markFileSector();
+					aggregate.markDone();
+				}
+				aggregate.totalBytes.set(smaller);
+			} else if (aggregate != null) {
+				children.remove(aggregate);
+			}
+			// A fresh listing may include files created since the scan. Reserve a count as well
+			// as the bytes for every surviving charged large file.
+			int removedCount = Math.min(Math.max(0, count), Math.max(0, directCount - largeFiles.size()));
+			if (removed != bytes || removedCount != count)
+				markTotalsApproximate();
+			subtractTotals(removed, removedCount);
+		}
+	}
+
+	private void subtractTotals(long bytes, int count) {
 		for (DirectoryNode n = this; n != null; n = n.parent) {
-			n.totalBytes.addAndGet(-size);
-			n.totalFileCount.addAndGet(-1);
+			n.totalBytes.updateAndGet(total -> Math.max(0L, total - bytes));
+			n.totalFileCount.updateAndGet(total -> Math.max(0, total - count));
+			n.sortStableByTotalBytes = false;
 		}
 	}
 
 	/**
-	 * Removes a child subtree after it has been deleted on disk. Subtracts the child's contribution from this node and
-	 * every ancestor.
+	 * Removes a child subtree after it has been deleted on disk. Only call after scan workers have drained
+	 * and file sectors have been injected. Subtracts the child's scanned contribution from this node
+	 * and every ancestor. Whole-folder deletion does not probe descendants for cross-directory hardlinks
+	 * or clones. A rescan may reassign their charge to a surviving file in another directory.
 	 */
 	public void removeChild(DirectoryNode child) {
-		if (child == null)
+		if (child == null || child.isFileSector())
 			return;
 		long bytes = child.totalBytes();
 		int count = child.totalFileCount();
@@ -243,10 +311,7 @@ public final class DirectoryNode {
 		}
 		if (!removed)
 			return;
-		for (DirectoryNode n = this; n != null; n = n.parent) {
-			n.totalBytes.addAndGet(-bytes);
-			n.totalFileCount.addAndGet(-count);
-		}
+		subtractTotals(bytes, count);
 	}
 
 	/**

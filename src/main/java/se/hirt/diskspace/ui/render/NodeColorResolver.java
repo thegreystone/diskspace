@@ -62,6 +62,11 @@ public interface NodeColorResolver {
 	default void onScanComplete() {
 	}
 
+	/** Drop colours based on obsolete ranks and sizes while retaining the surviving families' colours. */
+	default void onTreeMutated() {
+		onScanComplete();
+	}
+
 	/** Called once per live-scan tick so resolvers can drop caches for any top-level folder that just finalised. */
 	default void stabilizeFinalizedTopLevels() {
 	}

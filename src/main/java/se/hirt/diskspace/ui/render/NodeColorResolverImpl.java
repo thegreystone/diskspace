@@ -109,6 +109,13 @@ public final class NodeColorResolverImpl implements NodeColorResolver {
 		topLevelPaletteIdx.clear();
 	}
 
+	@Override
+	public void onTreeMutated() {
+		colorCache.clear();
+		finalizedTopLevels.clear();
+		topLevelPaletteIdx.keySet().retainAll(scanRoot == null ? Set.of() : Set.copyOf(scanRoot.children()));
+	}
+
 	/**
 	 * Per-tick maintenance for live scans. Detect any top-level folder that just transitioned to {@code DONE} and drop
 	 * its descendants' cached colours so the next render derives them against the now-final sort order. The top-level
@@ -131,15 +138,16 @@ public final class NodeColorResolverImpl implements NodeColorResolver {
 	public Color colorFor(DirectoryNode node) {
 		if (node == null || node == scanRoot)
 			return scheme.surface();
+		// Active-folder file sectors are short-lived. A scan-wide cache would retain every visit.
+		if (node.isFileSector())
+			return SectorPalette.forFileSector(scheme, node.path() == null ? "Smaller files" : node.name(),
+					Math.max(0, depthFromScanRoot(node) - 1));
 		Color cached = colorCache.get(node);
 		if (cached != null)
 			return cached;
 
 		Color computed;
-		if (node.isFileSector()) {
-			int d = depthFromScanRoot(node);
-			computed = SectorPalette.forFileSector(scheme, node.name(), Math.max(0, d - 1));
-		} else if (node.parent() == scanRoot || node.parent() == null) {
+		if (node.parent() == scanRoot || node.parent() == null) {
 			// Family root — palette pick by name with collision avoidance.
 			if ("Hidden".equals(node.name())) {
 				// Hidden has its own reserved grey via SectorPalette.forName (scheme-owned).

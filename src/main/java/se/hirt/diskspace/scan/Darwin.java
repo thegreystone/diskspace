@@ -80,10 +80,33 @@ public final class Darwin {
 
 	/** {@code O_RDONLY} — open for read-only. */
 	public static final int O_RDONLY = 0;
+	/** {@code O_NOFOLLOW} — fail with {@link #ELOOP} if the target path is a symbolic link. */
+	public static final int O_NOFOLLOW = 0x00000100;
+	/** {@code O_DIRECTORY} — fail with {@link #ENOTDIR} if the target path is not a directory. */
+	public static final int O_DIRECTORY = 0x00100000;
+	/** {@code O_CLOEXEC} — atomically set {@code FD_CLOEXEC} so forked child processes never inherit the fd. */
+	public static final int O_CLOEXEC = 0x01000000;
+
+	/** {@code EPERM} — operation not permitted (errno value). */
+	public static final int EPERM = 1;
+	/** {@code ENOENT} — no such file or directory (errno value). */
+	public static final int ENOENT = 2;
+	/** {@code EINTR} — interrupted system call (errno value; retryable except on {@code close(2)}). */
+	public static final int EINTR = 4;
+	/** {@code EIO} — I/O error (errno value; used as fallback sentinel when a syscall fails without setting errno). */
+	public static final int EIO = 5;
 	/** {@code EACCES} — permission denied (errno value). */
 	public static final int EACCES = 13;
 	/** {@code ENOTDIR} — not a directory (errno value). */
 	public static final int ENOTDIR = 20;
+	/** {@code EINVAL} — invalid argument (errno value). */
+	public static final int EINVAL = 22;
+	/** {@code ENOTSUP} — operation not supported on Darwin (errno value {@code 45}, distinct from Linux {@code 95}). */
+	public static final int ENOTSUP = 45;
+	/** {@code ELOOP} — too many levels of symbolic links, or {@link #O_NOFOLLOW} hit a symlink (errno value). */
+	public static final int ELOOP = 62;
+	/** {@code EOPNOTSUPP} — operation not supported on socket/mount VFS on Darwin (errno value). */
+	public static final int EOPNOTSUPP = 102;
 
 	// ── getattrlist / getattrlistbulk constants ───────────────────────────
 
@@ -126,9 +149,13 @@ public final class Darwin {
 	 */
 	public static final int ATTR_CMN_RETURNED_ATTRS = 0x80000000;
 
-	// fileattr bits
-	/** {@code ATTR_FILE_ALLOCSIZE} — bytes allocated on disk (physical size). uint64. */
+	// fileattr bits (ascending bit order; see <sys/attr.h>)
+	/** {@code ATTR_FILE_LINKCOUNT} — hardlink count ({@code st_nlink}). uint32. */
+	public static final int ATTR_FILE_LINKCOUNT = 0x00000001;
+	/** {@code ATTR_FILE_ALLOCSIZE} — bytes allocated on disk (physical size). off_t (int64). */
 	public static final int ATTR_FILE_ALLOCSIZE = 0x00000004;
+	/** {@code ATTR_FILE_DATALENGTH} — logical data-fork EOF length in bytes (matches {@code st_size}). off_t (int64). */
+	public static final int ATTR_FILE_DATALENGTH = 0x00000200;
 
 	// commonextattr bits (only valid when FSOPT_ATTR_CMN_EXTENDED is passed; see <sys/attr.h>)
 	/**
@@ -245,6 +272,68 @@ public final class Darwin {
 	 */
 	@CFunction(value = "getattrlistbulk", transition = Transition.NO_TRANSITION)
 	public static native int getattrlistbulk(int dirfd, PointerBase alist, PointerBase buf, long bufSize, long options);
+
+	/**
+	 * Safepoint-friendly {@link Transition#TO_NATIVE} libSystem bindings for off-FX directory and file inspection
+	 * ({@code MacCapabilities.fileInspector()}), where VFS lookups on external USB, SMB, NFS, or FUSE mounts may block
+	 * and must not delay GraalVM GC or JFR safepoints on the JavaFX UI thread.
+	 * <p>Every {@code @CFunction} invocation sits in its own 1-line static wrapper method with <b>no</b> surrounding
+	 * {@code try}/{@code catch}/{@code finally} control-flow edges so GraalVM Substrate VM's
+	 * {@code CFunctionSnippets} keeps the thread-state prologue and epilogue co-located in the same basic block. All
+	 * {@link UnmanagedMemory#free} and descriptor cleanup {@code try}/{@code finally} blocks must live in outer caller
+	 * frames.
+	 * <p><b>{@code errno} caveat across {@code TO_NATIVE} returns:</b> Substrate VM's
+	 * {@code ThreadStatusTransition.fromNativeToJava} slow path (taken only when a safepoint is pending on return)
+	 * acquires internal mutexes and runs pending safepoint callbacks without saving or restoring thread-local
+	 * {@code errno}. Callers therefore read {@link #__error()} only after a negative syscall return code has already
+	 * established failure, and must not rely on a specific {@code errno} value for safety-critical fallbacks (such as
+	 * retrying without {@code FSOPT_ATTR_CMN_EXTENDED}).
+	 */
+	@Platforms(Platform.DARWIN.class)
+	public static final class Blocking {
+
+		private Blocking() {
+		}
+
+		@CFunction(value = "statfs", transition = Transition.TO_NATIVE)
+		private static native int statfsNative(CCharPointer path, PointerBase buf);
+
+		@CFunction(value = "open", transition = Transition.TO_NATIVE)
+		private static native int openNative(CCharPointer path, int flags);
+
+		@CFunction(value = "close", transition = Transition.TO_NATIVE)
+		private static native int closeNative(int fd);
+
+		@CFunction(value = "getattrlist", transition = Transition.TO_NATIVE)
+		private static native int getattrlistNative(
+				CCharPointer path, PointerBase alist, PointerBase buf, long bufSize, long options);
+
+		@CFunction(value = "getattrlistbulk", transition = Transition.TO_NATIVE)
+		private static native int getattrlistbulkNative(
+				int dirfd, PointerBase alist, PointerBase buf, long bufSize, long options);
+
+		public static int callStatfs(CCharPointer path, PointerBase buf) {
+			return statfsNative(path, buf);
+		}
+
+		public static int callOpen(CCharPointer path, int flags) {
+			return openNative(path, flags);
+		}
+
+		public static int callClose(int fd) {
+			return closeNative(fd);
+		}
+
+		public static int callGetattrlist(
+				CCharPointer path, PointerBase alist, PointerBase buf, long bufSize, long options) {
+			return getattrlistNative(path, alist, buf, bufSize, options);
+		}
+
+		public static int callGetattrlistbulk(
+				int dirfd, PointerBase alist, PointerBase buf, long bufSize, long options) {
+			return getattrlistbulkNative(dirfd, alist, buf, bufSize, options);
+		}
+	}
 
 	// ── CoreFoundation ────────────────────────────────────────────────────
 	//

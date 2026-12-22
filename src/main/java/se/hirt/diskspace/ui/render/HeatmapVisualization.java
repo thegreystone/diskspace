@@ -29,6 +29,7 @@
 package se.hirt.diskspace.ui.render;
 
 import javafx.animation.AnimationTimer;
+import javafx.geometry.Point2D;
 import javafx.geometry.VPos;
 import javafx.scene.canvas.GraphicsContext;
 import javafx.scene.paint.Color;
@@ -61,6 +62,7 @@ public final class HeatmapVisualization implements Visualization {
 	private VisualizationHost host;
 	/** Hit-test cache, populated during render in painter order; consumed by {@link #hitTest} in reverse. */
 	private final List<RectHit> rects = new ArrayList<>();
+	private final List<Point2D> tinyHighlights = new ArrayList<>();
 
 	// ---- animation state ------------------------------------------------
 
@@ -104,6 +106,11 @@ public final class HeatmapVisualization implements Visualization {
 	@Override
 	public boolean isAnimating() {
 		return animating;
+	}
+
+	@Override
+	public void refreshAnimationTarget(double width, double height, RenderContext ctx) {
+		animNewCells = null;
 	}
 
 	/**
@@ -213,7 +220,7 @@ public final class HeatmapVisualization implements Visualization {
 					continue; // only top-level
 				if (!newByKey.containsKey(cellKey(old))) {
 					double cx = old.x() + old.w() / 2, cy = old.y() + old.h() / 2;
-					drawCellAlpha(g, old, lerp(old.x(), cx, t), lerp(old.y(), cy, t), lerp(old.w(), 0, t),
+					drawCellAlpha(g, ctx, old, lerp(old.x(), cx, t), lerp(old.y(), cy, t), lerp(old.w(), 0, t),
 							lerp(old.h(), 0, t), 1.0 - t);
 				}
 			}
@@ -224,7 +231,7 @@ public final class HeatmapVisualization implements Visualization {
 				double sy = oldCell != null ? oldCell.y() : newCell.y() + newCell.h() / 2;
 				double sw = oldCell != null ? oldCell.w() : 0;
 				double sh = oldCell != null ? oldCell.h() : 0;
-				drawCell(g, newCell, lerp(sx, newCell.x(), t), lerp(sy, newCell.y(), t), lerp(sw, newCell.w(), t),
+				drawCell(g, ctx, newCell, lerp(sx, newCell.x(), t), lerp(sy, newCell.y(), t), lerp(sw, newCell.w(), t),
 						lerp(sh, newCell.h(), t));
 			}
 		} else if (animDrillRect != null) {
@@ -241,7 +248,7 @@ public final class HeatmapVisualization implements Visualization {
 				double endY = HEATMAP_TOP_INSET + (cell.y() - dy) / dh * availH;
 				double endW = cell.w() / dw * canvasW;
 				double endH = cell.h() / dh * availH;
-				drawCell(g, cell, lerp(cell.x(), endX, t), lerp(cell.y(), endY, t), lerp(cell.w(), endW, t),
+				drawCell(g, ctx, cell, lerp(cell.x(), endX, t), lerp(cell.y(), endY, t), lerp(cell.w(), endW, t),
 						lerp(cell.h(), endH, t));
 			}
 			// New cells: grow from their position inside the old drill rect to fill the canvas.
@@ -250,7 +257,7 @@ public final class HeatmapVisualization implements Visualization {
 				double startY = dy + ((cell.y() - HEATMAP_TOP_INSET) / availH) * dh;
 				double startW = (cell.w() / canvasW) * dw;
 				double startH = (cell.h() / availH) * dh;
-				drawCell(g, cell, lerp(startX, cell.x(), t), lerp(startY, cell.y(), t), lerp(startW, cell.w(), t),
+				drawCell(g, ctx, cell, lerp(startX, cell.x(), t), lerp(startY, cell.y(), t), lerp(startW, cell.w(), t),
 						lerp(startH, cell.h(), t));
 			}
 		} else {
@@ -274,7 +281,7 @@ public final class HeatmapVisualization implements Visualization {
 				double endY = fpy + ((cell.y() - HEATMAP_TOP_INSET) / availH) * fph;
 				double endW = (cell.w() / canvasW) * fpw;
 				double endH = (cell.h() / availH) * fph;
-				drawCell(g, cell, lerp(cell.x(), endX, t), lerp(cell.y(), endY, t), lerp(cell.w(), endW, t),
+				drawCell(g, ctx, cell, lerp(cell.x(), endX, t), lerp(cell.y(), endY, t), lerp(cell.w(), endW, t),
 						lerp(cell.h(), endH, t));
 			}
 			// New sibling cells (everything except animFromNode and its children) zoom in
@@ -291,18 +298,18 @@ public final class HeatmapVisualization implements Visualization {
 				double zoomY = HEATMAP_TOP_INSET + (cell.y() - fpy) / fph * availH;
 				double zoomW = cell.w() / fpw * canvasW;
 				double zoomH = cell.h() / fph * availH;
-				drawCell(g, cell, lerp(zoomX, cell.x(), t), lerp(zoomY, cell.y(), t), lerp(zoomW, cell.w(), t),
+				drawCell(g, ctx, cell, lerp(zoomX, cell.x(), t), lerp(zoomY, cell.y(), t), lerp(zoomW, cell.w(), t),
 						lerp(zoomH, cell.h(), t));
 			}
 		}
 	}
 
-	private void drawCell(GraphicsContext g, LayoutCell cell, double x, double y, double w, double h) {
-		drawCellAlpha(g, cell, x, y, w, h, 1.0);
+	private void drawCell(GraphicsContext g, RenderContext ctx, LayoutCell cell, double x, double y, double w, double h) {
+		drawCellAlpha(g, ctx, cell, x, y, w, h, 1.0);
 	}
 
 	private void drawCellAlpha(
-			GraphicsContext g, LayoutCell cell, double x, double y, double w, double h, double alpha) {
+			GraphicsContext g, RenderContext ctx, LayoutCell cell, double x, double y, double w, double h, double alpha) {
 		if (w < 0.5 || h < 0.5 || alpha <= 0.01)
 			return;
 		Color base = cell.color();
@@ -326,7 +333,8 @@ public final class HeatmapVisualization implements Visualization {
 				g.setFont(Font.font("Segoe UI", FontWeight.SEMI_BOLD, 11));
 				g.setTextAlign(TextAlignment.LEFT);
 				g.setTextBaseline(VPos.TOP);
-				String suf = "  " + SizeFormat.format(bytes);
+				String suf = "  " + SizeFormat.scannedSize(bytes,
+						ctx.incomplete(cell.node()));
 				int chars = Math.max(2, (int) ((w - 12) / 6.5) - suf.length());
 				g.fillText(truncate(name, chars) + suf, x + 6, y + 4, Math.max(0, w - 12));
 			}
@@ -403,16 +411,16 @@ public final class HeatmapVisualization implements Visualization {
 			int depth, List<LayoutCell> out, RenderContext ctx) {
 		if (items.isEmpty() || w < 1 || h < 1)
 			return;
-		List<TreemapItem> remaining = new ArrayList<>(items);
-		while (!remaining.isEmpty() && w >= 1 && h >= 1) {
+		int cursor = 0;
+		while (cursor < items.size() && w >= 1 && h >= 1) {
 			double shortSide = Math.min(w, h);
 			List<TreemapItem> row = new ArrayList<>();
 			double rowSum = 0, rowMin = Double.POSITIVE_INFINITY, rowMax = 0;
-			while (!remaining.isEmpty()) {
-				TreemapItem next = remaining.get(0);
+			while (cursor < items.size()) {
+				TreemapItem next = items.get(cursor);
 				double nextArea = Math.max(0, next.bytes()) * scale;
 				if (nextArea <= 0) {
-					remaining.remove(0);
+					cursor++;
 					continue;
 				}
 				double trialSum = rowSum + nextArea;
@@ -425,7 +433,7 @@ public final class HeatmapVisualization implements Visualization {
 					rowSum = trialSum;
 					rowMin = trialMin;
 					rowMax = trialMax;
-					remaining.remove(0);
+					cursor++;
 				} else
 					break;
 			}
@@ -570,18 +578,24 @@ public final class HeatmapVisualization implements Visualization {
 		// Stable sort desc; ties keep declaration order so the unaccounted virtual entry stays positioned
 		// predictably relative to its siblings.
 		items.sort((a, b) -> Long.compare(b.bytes(), a.bytes()));
+		tinyHighlights.clear();
 		squarify(g, items, x, y, availW, availH, scale, 0, ctx);
+		if (!tinyHighlights.isEmpty()) {
+			g.setFill(host.scheme().accent());
+			for (Point2D point : tinyHighlights)
+				g.fillOval(point.getX() - 3, point.getY() - 3, 6, 6);
+		}
 	}
 
 	private List<TreemapItem> buildTopLevelTreemapItems(RenderContext ctx) {
 		DirectoryNode viewRoot = ctx.viewRoot();
 		NodeColorResolver colors = host.colors();
 		List<TreemapItem> items = new ArrayList<>();
-		for (DirectoryNode child : viewRoot.children()) {
+		for (DirectoryNode child : ctx.childrenOf(viewRoot)) {
 			items.add(new TreemapItem(child, child.totalBytes(), colors.colorFor(child), false, false));
 		}
 		Volume target = ctx.target();
-		if (viewRoot == ctx.scanRoot() && target.totalBytes() > 0) {
+		if (target.volumeRoot() && viewRoot == ctx.scanRoot() && target.totalBytes() > 0) {
 			long unaccounted = Math.max(0L, target.usedBytes() - viewRoot.totalBytes());
 			if (unaccounted > 0) {
 				items.add(new TreemapItem(null, unaccounted, host.scheme().surface().brighter(), true, false));
@@ -609,18 +623,18 @@ public final class HeatmapVisualization implements Visualization {
 			double scale, int depth, RenderContext ctx) {
 		if (items.isEmpty() || w < 1 || h < 1)
 			return;
-		List<TreemapItem> remaining = new ArrayList<>(items);
-		while (!remaining.isEmpty() && w >= 1 && h >= 1) {
+		int cursor = 0;
+		while (cursor < items.size() && w >= 1 && h >= 1) {
 			double shortSide = Math.min(w, h);
 			List<TreemapItem> row = new ArrayList<>();
 			double rowSum = 0;
 			double rowMin = Double.POSITIVE_INFINITY;
 			double rowMax = 0;
-			while (!remaining.isEmpty()) {
-				TreemapItem next = remaining.get(0);
+			while (cursor < items.size()) {
+				TreemapItem next = items.get(cursor);
 				double nextArea = Math.max(0, next.bytes()) * scale;
 				if (nextArea <= 0) {
-					remaining.remove(0);
+					cursor++;
 					continue;
 				}
 				double trialSum = rowSum + nextArea;
@@ -634,7 +648,7 @@ public final class HeatmapVisualization implements Visualization {
 					rowSum = trialSum;
 					rowMin = trialMin;
 					rowMax = trialMax;
-					remaining.remove(0);
+					cursor++;
 				} else {
 					break;
 				}
@@ -653,6 +667,21 @@ public final class HeatmapVisualization implements Visualization {
 				w -= thickness;
 			}
 		}
+		// The last strip itself can be thinner than one pixel. Its members have
+		// no individual rectangles, so use one marker for the strip, never a hit area.
+		if (depth == 0 && (ctx.hoverNode() != null || !ctx.selectedNodes().isEmpty())) {
+			for (int i = cursor; i < items.size(); i++) {
+				if (needsMarker(items.get(i), ctx)) {
+					tinyHighlights.add(new Point2D(x + w / 2, y + h / 2));
+					break;
+				}
+			}
+		}
+	}
+
+	private static boolean needsMarker(TreemapItem item, RenderContext ctx) {
+		return item.node() != null && (item.node() == ctx.hoverNode()
+				|| ctx.selectedNodes().size() <= 256 && ctx.isSelected(item.node()));
 	}
 
 	private static double worstAspect(double sum, double min, double max, double shortSide) {
@@ -700,8 +729,11 @@ public final class HeatmapVisualization implements Visualization {
 		// antialias to nothing) and we'd still pay for getNodeColor, hover-state derivation, fillRect, and a
 		// rects.add hit-test entry. JFR flagged the recursive squarify/drawTreemapCell chain as the FX-thread
 		// CPU dominant on big trees; this is the cheapest and biggest cut to its max-render time.
-		if (w < 1.0 || h < 1.0)
+		if (w < 1.0 || h < 1.0) {
+			if (depth == 0 && needsMarker(item, ctx))
+				tinyHighlights.add(new Point2D(x + w / 2, y + h / 2));
 			return;
+		}
 
 		Color base = item.color();
 		boolean hovered = false;
@@ -757,7 +789,8 @@ public final class HeatmapVisualization implements Visualization {
 				name = "Other";
 				bytes = item.bytes();
 			}
-			drawTreemapLabel(g, x, y, w, name, bytes, base);
+			drawTreemapLabel(g, x, y, w, name, bytes, base,
+					ctx.incomplete(item.node()));
 			if (recursable) {
 				double labelBand = 16;
 				if (childH > labelBand + HEATMAP_MIN_RECURSE_PX) {
@@ -785,17 +818,22 @@ public final class HeatmapVisualization implements Visualization {
 				squarify(g, childItems, childX, childY, childW, childH, childScale, depth + 1, ctx);
 			}
 		}
+		if (ctx.isSelected(item.node()) || item.node() != null && hovered) {
+			g.setStroke(host.scheme().accent());
+			g.setLineWidth(hovered ? 3 : 2);
+			g.strokeRect(x + 1, y + 1, Math.max(0, w - 2), Math.max(0, h - 2));
+		}
 	}
 
 	private void drawTreemapLabel(
 			GraphicsContext g, double x, double y, double w, String name, long bytes,
-			Color fillBase) {
+			Color fillBase, boolean incompleteFolder) {
 		Color textColor = textOn(fillBase);
 		g.setFill(textColor);
 		g.setFont(Font.font("Segoe UI", FontWeight.SEMI_BOLD, 11));
 		g.setTextAlign(TextAlignment.LEFT);
 		g.setTextBaseline(VPos.TOP);
-		String size = SizeFormat.format(bytes);
+		String size = SizeFormat.scannedSize(bytes, incompleteFolder);
 		double padded = Math.max(0, w - 12);
 		String sizeSuffix = "  " + size;
 		int approxCharsForName = Math.max(2, (int) (padded / 6.5) - sizeSuffix.length());
@@ -823,7 +861,8 @@ public final class HeatmapVisualization implements Visualization {
 		} else {
 			return;
 		}
-		String text = truncate(name, 60) + "  —  " + SizeFormat.format(bytes);
+		String text = truncate(name, 60) + "  —  "
+				+ (hoverNode == null ? SizeFormat.format(bytes) : ctx.sizeWithShare(hoverNode));
 		g.setFont(Font.font("Segoe UI", 11));
 		double pad = 8;
 		double textW = Math.min(w - 24, 6.5 * text.length() + 2 * pad);

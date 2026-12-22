@@ -42,6 +42,7 @@ import se.hirt.diskspace.model.DirectoryNode;
 import se.hirt.diskspace.model.StorageProfile;
 import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.platform.Capabilities;
+import se.hirt.diskspace.platform.DefaultFileInspector;
 import se.hirt.diskspace.scan.Scanner;
 import se.hirt.diskspace.ui.DeleteWorker.DeleteResult;
 import se.hirt.diskspace.ui.DeleteWorker.StagedItem;
@@ -53,9 +54,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static se.hirt.diskspace.ui.FxTestSupport.onFxThread;
 
@@ -92,6 +95,27 @@ class DiskViewTrashTest {
 			try (Fixture f = new Fixture(tempDir, Capabilities.Trash.NOOP)) {
 				Button btn = f.view.stagingTray().deleteButton();
 				assertEquals("Delete…", btn.getText());
+			}
+			return null;
+		});
+	}
+
+	@Test
+	void deleteKeyTogglesAnEntireSelectionWithoutUnstagingUnselectedRows() throws Exception {
+		Files.createFile(tempDir.resolve("a"));
+		Files.createFile(tempDir.resolve("b"));
+		Files.createFile(tempDir.resolve("c"));
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir, Capabilities.Trash.NOOP)) {
+				f.select("a", "c");
+				f.view.handleDeleteKey();
+				f.select("a", "b");
+				f.view.handleDeleteKey();
+				assertEquals(3, f.view.stagingTray().items().size());
+				f.view.handleDeleteKey();
+				assertEquals(1, f.view.stagingTray().items().size());
+				assertTrue(f.view.stagingTray().isStaged(tempDir.resolve("c")));
+				assertFalse(f.view.stagingTray().isStaged(tempDir.resolve("a")));
 			}
 			return null;
 		});
@@ -138,6 +162,14 @@ class DiskViewTrashTest {
 				assertTrue(Files.exists(keepFile));
 				assertEquals(100L, f.root.totalBytes());
 				assertTrue(staged.isEmpty());
+				assertEquals(List.of("keep.bin"), f.table.getItems().stream().map(Entry::name).toList());
+				var interim = f.view.contentsPane().fileLoader().sectorsFor(f.root);
+				assertEquals(1, interim.size());
+				FxTestSupport.awaitFiles(f.view);
+				var sectors = f.view.contentsPane().fileLoader().sectorsFor(f.root);
+				assertEquals(1, sectors.size());
+				assertSame(interim.getFirst(), sectors.getFirst());
+				assertEquals(keepFile, sectors.getFirst().path());
 			}
 			return null;
 		});
@@ -186,6 +218,54 @@ class DiskViewTrashTest {
 	}
 
 	@Test
+	void permanentDeleteKeepsRefusedMountStagedAndOnlyRemovesSuccessfulRows() throws Exception {
+		Path scan = Files.createDirectory(tempDir.resolve("scan")).toRealPath();
+		Path mount = Files.createDirectory(scan.resolve("mounted"));
+		Path protectedFile = Files.write(mount.resolve("keep.bin"), new byte[300]);
+		Path cache = Files.createDirectory(scan.resolve("cache"));
+		Files.write(cache.resolve("remove.bin"), new byte[120]);
+
+		Fixture f = onFxThread(() -> new Fixture(scan, Capabilities.Trash.NOOP));
+		try {
+			List<StagedItem> batch = onFxThread(() -> {
+				f.root.addChild("mounted", mount).addFile(300);
+				f.root.addChild("cache", cache).addFile(120);
+				f.view.refreshTable();
+				f.select("mounted", "cache");
+				f.view.handleDeleteKey();
+				return List.copyOf(f.view.stagingTray().items());
+			});
+			assertEquals(2, batch.size());
+			DeleteResult result = DeleteWorker.executeBatch(batch, false, Capabilities.Trash.NOOP,
+					DefaultFileInspector.INSTANCE, () -> Set.of(mount));
+			assertEquals(1, result.succeeded());
+			assertEquals(cache, result.deleted().getFirst().path());
+			assertEquals(1, result.failures().size());
+			assertTrue(result.failures().getFirst().contains(mount.toString()));
+			assertTrue(Files.exists(protectedFile));
+			assertFalse(Files.exists(cache));
+
+			onFxThread(() -> {
+				// Apply the successful rows as StagingTray does, without opening its failure alert.
+				f.view.updateAfterDelete(result);
+				List<StagedItem> staged = f.view.stagingTray().items();
+				staged.removeAll(result.deleted());
+				assertEquals(1, staged.size());
+				assertEquals(mount, staged.getFirst().path());
+				assertEquals(List.of(staged.getFirst().dirNode()), List.copyOf(f.root.children()));
+				assertEquals(300L, f.root.totalBytes());
+				assertEquals(1L, f.root.totalFileCount());
+				return null;
+			});
+		} finally {
+			onFxThread(() -> {
+				f.close();
+				return null;
+			});
+		}
+	}
+
+	@Test
 	void partialTrashFailureRemovesSucceededItemsAndKeepsFailedItemsStaged() throws Exception {
 		Path trashBin = Files.createDirectory(tempDir.resolve("fake-trash"));
 		Path scanDir = Files.createDirectory(tempDir.resolve("scan"));
@@ -223,7 +303,7 @@ class DiskViewTrashTest {
 				assertEquals(1, result.failures().size());
 
 				// Apply tree + staging updates without opening the modal failure Alert in headless tests:
-				f.view.updateAfterDelete(result.deleted());
+				f.view.updateAfterDelete(result);
 				staged.removeAll(result.deleted());
 
 				assertFalse(Files.exists(okFile));
@@ -300,6 +380,7 @@ class DiskViewTrashTest {
 		}
 
 		void select(String... names) {
+			FxTestSupport.awaitFiles(view);
 			table.getSelectionModel().clearSelection();
 			for (String name : names) {
 				int index = -1;
