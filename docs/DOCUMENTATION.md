@@ -12,6 +12,8 @@ table; contributors will want [DEVGUIDE.md](DEVGUIDE.md) instead.
     - [Coloring modes](#coloring-modes)
 - [Voronoi visualization](#voronoi-visualization)
     - [Level of detail (LOD)](#level-of-detail-lod)
+- [Windows notes](#windows-notes)
+- [Linux notes](#linux-notes)
 - [Mac notes](#mac-notes)
 - [Troubleshooting](#troubleshooting)
 
@@ -105,7 +107,11 @@ that isn't listed, open its folder with **Choose folder…**.
 the picture builds up live instead of appearing only once the scan finishes. You can **interact with the view the whole
 time** — drill into a folder, navigate up and down with the arrow keys, hover for details, or cycle visualization (`V`)
 and coloring (`C`) — all while data is still being gathered underneath. The view keeps updating around whatever you're
-looking at.
+looking at. On scanners that support mid-scan stopping (macOS bulk, Linux bulk, and parallel/sequential scans), click
+**Stop Scan** in the top-right header or press `S` to stop in place and explore the partial results (incomplete subtree
+totals are prefixed with `≥`, or shown as `Unknown` if no bytes were counted there yet). When you scan a subfolder rather than a volume root — via **Choose folder…**,
+command-line path arguments, or folder drag-and-drop — whole-disk `Free` and `Other` sectors are omitted so the folder
+fills the entire chart.
 
 ## Preferences
 
@@ -195,6 +201,43 @@ huge `maxSites.sub` you won't pay sub-cell layout cost on parents too small to r
 **Smaller cells** render in a muted theme shade (surface, darker) so they're visually distinct from real per-node
 cells. They aren't clickable — there's no single node to drill into — but the rolled-up children are still in the file
 table on the right with their actual byte counts. So the LOD only hides the *geometry*, not the data.
+
+## Windows notes
+
+**Elevated MFT scanning and physical on-disk sizing.** Running as Administrator unlocks the NTFS Master File Table
+scanner on local NTFS volume roots (`C:\`, `D:\`, …). When launched unelevated, DiskSpace offers a one-click **Restart
+as Administrator** prompt (forwarding any command-line folder arguments across UAC). During an MFT scan, both the chart
+and the file table report physical allocated bytes on disk — including sparse files (WSL2 `.vhdx`, Docker volumes),
+NTFS-compressed files, and CompactOS / WOF-compressed system binaries — and count hard links within a directory once.
+Windows subfolder scans (and explicitly selected Parallel or Sequential scans) walk directories via Java NIO and report
+logical file sizes.
+
+**Cloud files (OneDrive / iCloud Drive) and links.** Cloud folders are scanned without recalling online-only
+(`0`-byte) placeholders: an MFT scan charges cloud files only for the blocks they occupy on disk and skips symbolic
+links, directory junctions, and mounted sub-volumes, whereas Java NIO scans report logical file sizes. During permanent
+recursive deletion (`Shift`+`Del`), DiskSpace likewise inspects Windows reparse tags before descending: deleting a
+symlink or directory junction removes only the link itself, and permanent deletion refuses to cross into a separate
+mounted volume.
+
+**Recycle Bin vs permanent delete.** Clicking **Move to Recycle Bin…** in the staging tray moves items to the Windows
+Recycle Bin via Shell32 (`SHFileOperationW` with `FOF_ALLOWUNDO`) without loading AWT. Hold `Shift` when clicking
+**Move to Recycle Bin…** (or press `Shift`+`Del`) to bypass the Recycle Bin and confirm permanent deletion.
+
+## Linux notes
+
+**Native bulk scanner and physical block accounting.** The released Linux native binary scans local filesystems via
+glibc `getdents64(2)` and `statx(2)`, charging allocated 512-byte blocks (`stx_blocks × 512`) so sparse VM images,
+containers, and databases reflect real disk usage rather than apparent EOF length. Same-device bind mounts and hard
+links are deduplicated by `(device, inode)` while keeping distinct `overlayfs` layer devices separate so files from
+different layers are not falsely collapsed. Storage medium detection (`SSD` / `HDD` / `MIXED` / `NETWORK`) reads
+`/sys/dev/block` directly (with device-node `stx_rdev` fallback for Btrfs mounts) without spawning external `lsblk` or
+`findmnt` subprocesses. Network shares continue to use the 16-thread parallel scanner.
+
+**Freedesktop Trash vs permanent delete.** Clicking **Move to Trash…** in the staging tray moves items into the
+Freedesktop.org Trash (`$XDG_DATA_HOME/Trash` or per-mount `.Trash-$UID`) using atomic
+`renameat2(..., RENAME_NOREPLACE)` so existing trash entries are never overwritten. Hold `Shift` when clicking
+**Move to Trash…** (or press `Shift`+`Del`) to bypass Trash and confirm permanent deletion; permanent recursive deletion
+consults `/proc/self/mountinfo` and refuses to cross mount or bind-mount boundaries.
 
 ## Mac notes
 

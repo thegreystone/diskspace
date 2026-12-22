@@ -352,18 +352,9 @@
     {
       "type": "com.sun.glass.ui.win.WinDnDClipboard",
       "jniAccessible": true,
-      "methods": [
-        {
-          "name": "getInstance",
-          "parameterTypes": []
-        },
-        {
-          "name": "setDragButton",
-          "parameterTypes": [
-            "int"
-          ]
-        }
-      ]
+      "allDeclaredConstructors": true,
+      "allDeclaredFields": true,
+      "allDeclaredMethods": true
     },
     {
       "type": "com.sun.glass.ui.win.WinGestureSupport",

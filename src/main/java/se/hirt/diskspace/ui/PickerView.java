@@ -864,7 +864,8 @@ public final class PickerView {
 								new HelpRow("E  F", "Open in system file explorer"),
 								new HelpRow("Del", "Stage / unstage selection for deletion"),
 								new HelpRow("R", "Re-scan the current disk"),
-								new HelpRow("V", "Toggle visualization (sunburst / heatmap)"),
+								new HelpRow("S", "Stop a supported scan and keep partial results"),
+								new HelpRow("V", "Cycle visualization (sunburst / heatmap / Voronoi)"),
 								new HelpRow("C", "Cycle coloring mode"),
 								new HelpRow("H", "Hide / show free space")))),
 				this::toggleHelp);

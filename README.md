@@ -84,16 +84,20 @@ a window may not see mapped network drive letters. Pass those folders on the com
 | `Shift`+`Del` | Permanently delete staged items (or stage selection and prompt for permanent delete), bypassing Recycle Bin / Trash. |
 | `Enter`   | Open the selected folder in the file table (double-clicking a folder row does the same).           |
 | `Shift`+click | Select a range of rows in the file table.                                                      |
-| `Ctrl`+click | Add / remove a single row from the selection (`Cmd`+click on macOS).                            |
+| `Ctrl`+click | Add / remove a table row or chart item from the selection (`Cmd`+click on macOS).               |
 | `Ctrl`+`A` | Select all rows in the file table (`Cmd`+`A` on macOS).                                           |
-| `R`       | Re-scan the current disk from scratch.                                                             |
-| `S`       | (picker only) Cycle scan strategy: Auto → MFT → Parallel → Sequential.                             |
+| `R`       | Re-scan the current disk or folder from scratch.                                                   |
+| `S`       | (picker only) Cycle scan strategy: Auto → Bulk / MFT → Parallel → Sequential.                      |
+| `S`       | (disk view only) Stop a supported scan in place and keep partial results.                          |
 | `H`       | (picker only) Show / hide unavailable disks (off-screen, unreadable media). Hidden by default.     |
+| `H`       | (disk view only) Hide / show free space in the visualization.                                      |
 | `U`       | Toggle size units between decimal (GB, default) and binary (GiB).                                  |
 | `V`       | Cycle visualization: sunburst (default) → heatmap (squarified treemap) → Voronoi (weighted).       |
 | `C`       | Cycle coloring mode (Classic, Black & White, …).                                                   |
-| `H`       | Hide / show free space in the visualization (disk view only).                                      |
-| `Esc`     | Show / hide the keyboard-shortcut overlay (renders on top of the live view).                       |
+| `T`       | Toggle theme between dark and light.                                                               |
+| `A`       | Show / hide the About overlay.                                                                     |
+| `L`       | Show / hide the license overlay.                                                                   |
+| `Esc`     | Show / hide the keyboard-shortcut overlay (closes an open overlay or cancels a held Voronoi load). |
 | `Q`       | Quit DiskSpace.                                                                                    |
 
 Click any segment of the breadcrumb to jump to that ancestor, or the center hub to reset to the scan root. Click the

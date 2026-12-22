@@ -677,7 +677,7 @@ public final class DiskView {
 						new HelpRow("R", "Re-scan the current disk"),
 						new HelpRow("S", "Stop a supported scan and keep partial results"),
 						new HelpRow("U", "Toggle size units (GB / GiB)"),
-						new HelpRow("V", "Toggle visualization (sunburst / heatmap)"),
+						new HelpRow("V", "Cycle visualization (sunburst / heatmap / Voronoi)"),
 						new HelpRow("C", "Cycle coloring mode"),
 						new HelpRow("H", "Hide / show free space"),
 						new HelpRow("T", "Toggle theme (dark / light)"),
