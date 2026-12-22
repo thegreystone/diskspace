@@ -36,6 +36,43 @@ Download the binary for your platform from the
 
 Building from source and contributing: see [docs/DEVGUIDE.md](docs/DEVGUIDE.md).
 
+## Opening folders and printing a scan report
+
+Drop folders anywhere in the window or pass them on the command line. Each folder gets its own tab. The first
+folder is scanned at once and each of the others when you first select its tab.
+With no arguments DiskSpace opens the disk picker. Relative paths start in the directory where you launched DiskSpace.
+
+```sh
+diskspace "Projects/Current work" Downloads
+diskspace --scan-report "Projects/Current work"
+diskspace --scan-report -- -folder
+diskspace --help
+```
+
+Use the name of your executable in place of `diskspace`. The `--` marker lets you pass names starting with a dash.
+If an argument cannot be used, DiskSpace opens the disk picker and shows the problem in a tab named "Command line".
+
+`--scan-report` scans one folder without opening a window or requesting administrator access. It prints one
+`key=value` per line in UTF-8, including the scan root, scanner, storage profile, total bytes, file count, permission
+denials and elapsed milliseconds. `usesPhysicalSize` indicates whether the scanner counts allocated bytes.
+On macOS and Linux, `root` escapes backslashes, carriage returns and line feeds as `\\`, `\r` and `\n`.
+Windows paths keep their usual backslashes.
+Check `permissionsDenied` for skipped entries even when the scan succeeds.
+
+The exit code is 0 on success, 1 for a scan or output error, and 2 for invalid arguments.
+
+On Windows the released executable is a windowed program, so a shell shows no output from it and may not wait
+for it:
+
+- Redirect the report to a file. A batch file then waits for DiskSpace and sets `%ERRORLEVEL%`.
+- At a `cmd` prompt, put `start /b /wait ""` in front of the command to wait for the exit code.
+- In PowerShell, use `Start-Process -Wait -PassThru -RedirectStandardOutput report.txt` and read `ExitCode`.
+- The `native-console` build profile gives a console-attached executable instead.
+
+Windows does not let you drag folders from Explorer onto a DiskSpace window that runs as administrator, and such
+a window may not see mapped network drive letters. Pass those folders on the command line, a network folder as
+`\\server\share\folder`.
+
 ## Keybindings
 
 | Key       | Action                                                                                             |

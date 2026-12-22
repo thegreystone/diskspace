@@ -28,15 +28,26 @@
  */
 package se.hirt.diskspace.ui;
 
+import javafx.concurrent.Task;
 import javafx.scene.control.Label;
 import javafx.scene.control.Tab;
 import javafx.scene.control.TabPane;
+import javafx.scene.input.DragEvent;
+import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
+import javafx.scene.input.TransferMode;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.Region;
 import javafx.scene.paint.Color;
+import se.hirt.diskspace.App;
 import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.ui.theme.ColorScheme;
+import se.hirt.diskspace.ui.theme.Theme;
+
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 
 public final class MainWindow {
 
@@ -44,8 +55,13 @@ public final class MainWindow {
 	private final TabPane tabs;
 	private ColorScheme scheme;
 	private final Tab plusTab;
+	private boolean closed;
 
 	public MainWindow(ColorScheme scheme) {
+		this(scheme, List.of());
+	}
+
+	public MainWindow(ColorScheme scheme, List<Path> folders) {
 		this.scheme = scheme;
 
 		tabs = new TabPane();
@@ -53,7 +69,6 @@ public final class MainWindow {
 
 		plusTab = new Tab("+");
 		plusTab.setClosable(false);
-		plusTab.setContent(buildHint());
 		tabs.getTabs().add(plusTab);
 
 		// Selecting "+" opens a fresh picker tab and selects it.
@@ -64,12 +79,27 @@ public final class MainWindow {
 			}
 		});
 
-		// Start with one picker tab already open.
-		Tab first = openPickerTab();
-		tabs.getSelectionModel().select(first);
-
 		root = new BorderPane(tabs);
 		restyle();
+		if (folders.isEmpty())
+			tabs.getSelectionModel().select(openPickerTab());
+		else
+			openFolders(folders, null);
+
+		// Accept COPY only. A drop starts a scan and never moves the source folder.
+		root.addEventFilter(DragEvent.DRAG_OVER, event -> {
+			if (event.getDragboard().hasFiles()) {
+				event.acceptTransferModes(TransferMode.COPY);
+				event.consume();
+			}
+		});
+		root.addEventFilter(DragEvent.DRAG_DROPPED, event -> {
+			if (event.getDragboard().hasFiles()) {
+				openDroppedFolders(event.getDragboard().getFiles());
+				event.setDropCompleted(true);
+				event.consume();
+			}
+		});
 
 		// Single-key shortcuts should reach the active tab's content (DiskView or
 		// PickerView) even when focus is on the TabPane header. Each content also
@@ -84,6 +114,14 @@ public final class MainWindow {
 				dv.dispatchTopLevelKey(e);
 			} else if (data instanceof PickerView pv) {
 				pv.dispatchTopLevelKey(e);
+			} else if (!e.isShortcutDown() && !e.isAltDown() && !e.isShiftDown()) {
+				if (e.getCode() == KeyCode.Q) {
+					e.consume();
+					App.requestQuit();
+				} else if (e.getCode() == KeyCode.T) {
+					e.consume();
+					Theme.toggle();
+				}
 			}
 		});
 
@@ -100,6 +138,8 @@ public final class MainWindow {
 				dv.getRoot().requestFocus();
 			} else if (data instanceof PickerView pv) {
 				pv.getRoot().requestFocus();
+			} else if (data instanceof Path folder) {
+				resolveFolder(newT, folder);
 			}
 		});
 	}
@@ -108,22 +148,37 @@ public final class MainWindow {
 		return root;
 	}
 
+	/** Shows a command-line problem, or the usage text, where a windowed launch has no console to print it on. */
+	public void showLaunchMessage(String text) {
+		showMessage("Command line", text);
+	}
+
+	private void showMessage(String title, String text) {
+		Tab tab = newTab(title);
+		tab.setContent(messageLabel(text));
+		tabs.getSelectionModel().select(tab);
+	}
+
+	/** One daemon thread per lookup: a call that hangs on a dead share must not hold up the next folder. */
+	private static void runInBackground(Task<?> task) {
+		Thread.ofPlatform().daemon().name("folder-resolve").start(task);
+	}
+
 	/**
 	 * Live theme handoff. Called by {@code App}'s {@link se.hirt.diskspace.ui.theme.Theme} listener after the new
-	 * scheme has been stored. Refreshes our own inline styles, rebuilds the "+" hint pane (a transient label — cheaper
-	 * to recreate than to restyle in place), and fans out to every open tab so per-view inline styles get re-applied
-	 * too.
+	 * scheme has been stored. Refreshes the tab pane and each open tab.
 	 */
 	public void applyTheme(ColorScheme newScheme) {
 		this.scheme = newScheme;
 		restyle();
-		plusTab.setContent(buildHint());
 		for (Tab t : tabs.getTabs()) {
 			Object data = t.getUserData();
 			if (data instanceof DiskView dv) {
 				dv.applyTheme(newScheme);
 			} else if (data instanceof PickerView pv) {
 				pv.applyTheme(newScheme);
+			} else if (t.getContent() instanceof Label message) {
+				message.setTextFill(scheme.textMuted());
 			}
 		}
 	}
@@ -140,40 +195,124 @@ public final class MainWindow {
 	 * tearing down.
 	 */
 	public void shutdown() {
+		closed = true;
 		for (Tab t : tabs.getTabs()) {
-			Object data = t.getUserData();
-			if (data instanceof DiskView dv) {
-				try {
-					dv.shutdown();
-				} catch (RuntimeException ignored) {
-					// Swallow — we're on the way out.
-				}
+			try {
+				disposeTab(t);
+			} catch (RuntimeException ignored) {
+				// Continue shutting down the remaining tabs.
 			}
 		}
 	}
 
+	private static void disposeTab(Tab tab) {
+		Object data = tab.getUserData();
+		tab.setUserData(null);
+		if (data instanceof PickerView pv)
+			pv.dispose();
+		else if (data instanceof DiskView dv)
+			dv.shutdown();
+		else if (data instanceof Task<?> task)
+			task.cancel();
+	}
+
+	private Tab newTab(String title) {
+		Tab tab = new Tab(title);
+		tab.setOnClosed(e -> disposeTab(tab));
+		tabs.getTabs().add(tabs.getTabs().indexOf(plusTab), tab);
+		return tab;
+	}
+
 	private Tab openPickerTab() {
-		Tab tab = new Tab("New disk");
+		Tab tab = newTab("New disk");
 		PickerView picker = new PickerView(scheme, v -> swapToSunburst(tab, v));
-		// Stash before setContent so the selection listener (and the MainWindow key
-		// handler) find a content object as soon as the tab becomes visible.
 		tab.setUserData(picker);
 		tab.setContent(picker.getRoot());
-		// Closing the tab directly (the X) should release whatever it holds — a picker still
-		// streaming in disks, or a disk view mid-scan — rather than leaving that work running
-		// headless until app quit. Reads userData at close time so it handles either content.
-		tab.setOnClosed(e -> {
-			Object data = tab.getUserData();
-			if (data instanceof PickerView pv) {
-				pv.dispose();
-			} else if (data instanceof DiskView dv) {
-				dv.shutdown();
+		return tab;
+	}
+
+	Task<List<Path>> openDroppedFolders(List<File> files) {
+		// The dragboard is valid only during the event. Even isDirectory can block on a disconnected share.
+		List<File> snapshot = List.copyOf(files);
+		Tab target = tabs.getSelectionModel().getSelectedItem();
+		Object original = target == null ? null : target.getUserData();
+		Task<List<Path>> filter = new Task<>() {
+			@Override
+			protected List<Path> call() {
+				return snapshot.stream().filter(File::isDirectory)
+						.map(f -> f.toPath().toAbsolutePath().normalize()).toList();
+			}
+		};
+		filter.setOnSucceeded(e -> {
+			if (closed || filter.getValue().isEmpty())
+				return;
+			// Closing the tab that received the drop before the folders were checked cancels the drop.
+			if (target != null && !tabs.getTabs().contains(target))
+				return;
+			boolean reuse = original instanceof PickerView && target.getUserData() == original
+					&& tabs.getSelectionModel().getSelectedItem() == target;
+			openFolders(filter.getValue(), reuse ? target : null);
+		});
+		filter.setOnFailed(e -> {
+			if (!closed && (target == null || tabs.getTabs().contains(target)))
+				showMessage("Drop", "Cannot open dropped folders. " + failureMessage(filter.getException()));
+		});
+		runInBackground(filter);
+		return filter;
+	}
+
+	private void openFolders(List<Path> folders, Tab picker) {
+		// Reserve tabs in argument order. Start each scan on first selection to avoid a pool per background tab.
+		Tab first = null;
+		for (Path folder : folders) {
+			String title = folder.getFileName() == null ? folder.toString() : folder.getFileName().toString();
+			Tab tab = first == null && picker != null ? picker : newTab(title);
+			if (tab == picker) {
+				disposeTab(picker);
+				tab.setText(title);
+				tab.setContent(null);
+			}
+			if (first == null)
+				first = tab;
+			tab.setUserData(folder);
+		}
+		tabs.getSelectionModel().select(first);
+		// At startup the selection listener is not yet installed. A reused picker is already selected.
+		if (first.getUserData() instanceof Path folder)
+			resolveFolder(first, folder);
+	}
+
+	private Label messageLabel(String text) {
+		Label message = new Label(text);
+		message.setTextFill(scheme.textMuted());
+		message.setWrapText(true);
+		message.setStyle("-fx-padding: 24;");
+		return message;
+	}
+
+	private void resolveFolder(Tab tab, Path folder) {
+		Label message = messageLabel("Opening " + folder + "…");
+		tab.setContent(message);
+		Task<Volume> task = new Task<>() {
+			@Override
+			protected Volume call() {
+				if (!Files.isDirectory(folder) || !Files.isReadable(folder))
+					throw new IllegalArgumentException("Choose a folder you can read.");
+				return Volume.from(folder);
+			}
+		};
+		tab.setUserData(task);
+		task.setOnSucceeded(e -> {
+			if (tab.getUserData() == task)
+				swapToSunburst(tab, task.getValue());
+		});
+		task.setOnFailed(e -> {
+			if (tab.getUserData() == task) {
+				tab.setUserData(null);
+				message.setText("Cannot open " + folder + "\n" + failureMessage(task.getException()));
 			}
 		});
-		// Insert before the "+" tab so "+" stays last.
-		int insertAt = tabs.getTabs().indexOf(plusTab);
-		tabs.getTabs().add(insertAt, tab);
-		return tab;
+		runInBackground(task);
 	}
 
 	private void swapToSunburst(Tab tab, Volume v) {
@@ -192,15 +331,12 @@ public final class MainWindow {
 		tab.setUserData(dv);
 		tab.setContent(dv.getRoot());
 		// Keys should target the new view immediately, before the user clicks anything.
-		dv.getRoot().requestFocus();
+		if (tabs.getSelectionModel().getSelectedItem() == tab)
+			dv.getRoot().requestFocus();
 	}
 
-	private Region buildHint() {
-		Label hint = new Label("Click + to open a disk picker.");
-		hint.setStyle("-fx-text-fill: " + toCss(scheme.textMuted()) + ";" + "-fx-padding: 36;");
-		BorderPane p = new BorderPane(hint);
-		p.setStyle("-fx-background-color: " + toCss(scheme.background()) + ";");
-		return p;
+	private static String failureMessage(Throwable failure) {
+		return failure.getMessage() != null ? failure.getMessage() : failure.toString();
 	}
 
 	private static String toCss(Color c) {

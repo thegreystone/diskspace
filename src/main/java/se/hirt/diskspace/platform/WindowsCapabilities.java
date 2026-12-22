@@ -52,6 +52,14 @@ public final class WindowsCapabilities {
 	private WindowsCapabilities() {
 	}
 
+	/** The MFT enumerator walks an entire drive, even when a folder on that drive is readable as NTFS. */
+	static boolean isMftRoot(Volume volume) {
+		if (volume == null || !volume.volumeRoot() || volume.root() == null)
+			return false;
+		Path root = volume.root().normalize();
+		return root.isAbsolute() && root.getParent() == null;
+	}
+
 	/**
 	 * MFT scanner provider — wraps {@link MftScanner} as a {@link ScannerProvider} so cross-platform code in
 	 * {@code Scanner.forVolume} can select it generically. Only matches {@link ScanStrategy#AUTO} and
@@ -67,7 +75,7 @@ public final class WindowsCapabilities {
 
 			@Override
 			public boolean canScan(Volume volume) {
-				return MftScanner.canScan(volume);
+				return isMftRoot(volume) && MftScanner.canScan(volume);
 			}
 
 			@Override
@@ -97,6 +105,11 @@ public final class WindowsCapabilities {
 			@Override
 			public boolean isElevated() {
 				return WindowsElevation.isElevated();
+			}
+
+			@Override
+			public String[] launchArguments(String[] args) {
+				return WindowsElevation.nativeArguments();
 			}
 
 			@Override

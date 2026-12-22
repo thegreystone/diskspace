@@ -48,6 +48,7 @@ import javafx.stage.Window;
 import javafx.util.Duration;
 import se.hirt.diskspace.model.StorageProfile;
 import se.hirt.diskspace.model.Volume;
+import se.hirt.diskspace.platform.Capabilities;
 import se.hirt.diskspace.scan.ScanStrategy;
 import se.hirt.diskspace.scan.Scanner;
 import se.hirt.diskspace.settings.Settings;
@@ -219,6 +220,12 @@ public final class PickerView {
 		Region spacer = new Region();
 		HBox.setHgrow(spacer, Priority.ALWAYS);
 		HBox chooseRow = new HBox(choose, spacer, strategyLabel);
+		if (!Capabilities.ELEVATION.isElevated()) {
+			Label dropHint = new Label("or drop folders here");
+			HBox.setMargin(dropHint, new Insets(0, 0, 0, 12));
+			styleRefreshers.add(() -> dropHint.setTextFill(this.scheme.textMuted()));
+			chooseRow.getChildren().add(1, dropHint);
+		}
 		chooseRow.setAlignment(Pos.CENTER_LEFT);
 		chooseRow.setPadding(new Insets(20, 0, 0, 0));
 
