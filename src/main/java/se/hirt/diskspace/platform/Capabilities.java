@@ -89,11 +89,16 @@ public final class Capabilities {
 			return false;
 		}
 
+		/** Windows native images need the original UTF-16 command line, before narrowing and glob expansion. */
+		default String[] launchArguments(String[] args) {
+			return args;
+		}
+
 		default boolean relaunchElevated() {
 			return false;
 		}
 
-		/** Relaunches elevated, explicitly forwarding {@code args} when non-empty. */
+		/** Relaunches elevated, explicitly forwarding {@code args} including an empty argument list. */
 		default boolean relaunchElevated(List<String> args) {
 			return relaunchElevated();
 		}

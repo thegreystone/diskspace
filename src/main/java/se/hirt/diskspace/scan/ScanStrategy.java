@@ -39,14 +39,14 @@ package se.hirt.diskspace.scan;
 public enum ScanStrategy {
 	/**
 	 * Pick the fastest implementation available for each volume. NTFS on Windows with admin privilege gets the MFT
-	 * scanner; local volumes on macOS get the getattrlistbulk-based bulk scanner; everything else gets parallel walking
+	 * scanner; local volumes on macOS and Linux get the native bulk scanner; everything else gets parallel walking
 	 * sized to the storage profile.
 	 */
 	AUTO,
 	/**
-	 * Force the macOS bulk scanner ({@code getattrlistbulk(2)} per directory). Falls back to PARALLEL if the volume
-	 * isn't eligible (non-Mac, JVM dev mode, or a network mount where {@code getattrlistbulk}'s per-syscall
-	 * amortisation loses to the parallel walker's latency-hiding fan-out).
+	 * Force the native bulk scanner ({@code getattrlistbulk(2)} on macOS, {@code getdents64(2)} + {@code statx(2)} on
+	 * Linux). Falls back to PARALLEL if the volume isn't eligible (Windows, JVM dev mode, or a network mount where
+	 * per-syscall amortisation loses to the parallel walker's latency-hiding fan-out).
 	 */
 	BULK,
 	/**

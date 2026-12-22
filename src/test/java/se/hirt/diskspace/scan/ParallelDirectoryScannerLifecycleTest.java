@@ -33,12 +33,15 @@ import se.hirt.diskspace.model.DirectoryNode;
 
 import java.io.IOException;
 import java.net.URI;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.ClosedFileSystemException;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileSystem;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
@@ -151,14 +154,135 @@ class ParallelDirectoryScannerLifecycleTest extends AbstractScannerLifecycleCont
 			closedRoot = zipFs.getPath("/");
 		}
 
-		ParallelDirectoryScanner scanner = createScanner();
+		assertSingleFailure(createScanner(), closedRoot, ClosedFileSystemException.class);
+	}
+
+	@Test
+	void rootOpenFailuresAreTerminal() throws Exception {
+		assertSingleFailure(new ParallelDirectoryScanner(1, path -> {
+			throw new IOException("open failed");
+		}), tempDir, IOException.class);
+		assertSingleFailure(new ParallelDirectoryScanner(1, path -> {
+			throw new AccessDeniedException(path.toString());
+		}), tempDir, AccessDeniedException.class);
+	}
+
+	@Test
+	void rootIteratorFailureAfterOneFileDoesNotPublishPartialTotals() throws Exception {
+		Path file = Files.writeString(tempDir.resolve("visible"), "one");
+		ParallelDirectoryScanner scanner = new ParallelDirectoryScanner(1, path -> new DirectoryStream<>() {
+			@Override
+			public Iterator<Path> iterator() {
+				return new Iterator<>() {
+					boolean first = true;
+
+					@Override
+					public boolean hasNext() {
+						if (first)
+							return true;
+						throw new DirectoryIteratorException(new IOException("iteration failed"));
+					}
+
+					@Override
+					public Path next() {
+						first = false;
+						return file;
+					}
+				};
+			}
+
+			@Override
+			public void close() {
+			}
+		});
+		assertSingleFailure(scanner, tempDir, IOException.class);
+	}
+
+	@Test
+	void deniedChildStillAllowsCompletion() throws Exception {
+		Path child = Files.createDirectory(tempDir.resolve("blocked"));
+		Files.writeString(tempDir.resolve("visible"), "one");
+		ParallelDirectoryScanner scanner = new ParallelDirectoryScanner(2, path -> {
+			if (path.equals(child))
+				throw new AccessDeniedException(child.toString());
+			return Files.newDirectoryStream(path);
+		});
+		var denied = new java.util.concurrent.atomic.AtomicLong();
+		var result = new java.util.concurrent.CompletableFuture<DirectoryNode>();
+		scanner.scan(tempDir, new Scanner.ScanListener() {
+			public void onStart(DirectoryNode root) {}
+			public void onProgress(long files, long bytes, String path) {}
+			public void onPermissionsDenied(long count) { denied.set(count); }
+			public void onComplete(DirectoryNode root) { result.complete(root); }
+			public void onError(Throwable t) { result.completeExceptionally(t); }
+		});
+		assertEquals(1, result.get(10, TimeUnit.SECONDS).totalFileCount());
+		assertEquals(1, denied.get());
+	}
+
+	@Test
+	void uncheckedRootFailureIsTerminal() throws Exception {
+		assertSingleFailure(new ParallelDirectoryScanner(1, path -> {
+			throw new IllegalStateException("open failed");
+		}), tempDir, IllegalStateException.class);
+	}
+
+	@Test
+	void foldersBelowTheRootThatCannotBeListedAreSkippedWithoutCountingAsDenied() throws Exception {
+		Path root = createStandardFixture(tempDir);
+		Path alpha = root.resolve("alpha");
+		Path beta = root.resolve("beta");
+		Path gamma = Files.createDirectory(root.resolve("gamma"));
+		Files.write(gamma.resolve("c.bin"), new byte[16]);
+		ParallelDirectoryScanner scanner = new ParallelDirectoryScanner(2, path -> {
+			if (path.equals(alpha))
+				throw new IOException("listing failed");
+			if (path.equals(beta))
+				throw new IllegalStateException("unexpected failure");
+			if (path.equals(gamma))
+				throw new LinkageError("unexpected error");
+			return Files.newDirectoryStream(path);
+		});
+		var denied = new java.util.concurrent.atomic.AtomicLong();
+		var result = new java.util.concurrent.CompletableFuture<DirectoryNode>();
+		scanner.scan(root, new Scanner.ScanListener() {
+			@Override
+			public void onStart(DirectoryNode liveRoot) {
+			}
+
+			@Override
+			public void onProgress(long files, long bytes, String currentPath) {
+			}
+
+			@Override
+			public void onPermissionsDenied(long count) {
+				denied.set(count);
+			}
+
+			@Override
+			public void onComplete(DirectoryNode completed) {
+				result.complete(completed);
+			}
+
+			@Override
+			public void onError(Throwable t) {
+				result.completeExceptionally(t);
+			}
+		});
+		// Only top.bin is left: the files in the three folders that could not be listed are not counted.
+		assertEquals(1, result.get(10, TimeUnit.SECONDS).totalFileCount());
+		assertEquals(0, denied.get());
+	}
+
+	private static void assertSingleFailure(ParallelDirectoryScanner scanner, Path folder,
+			Class<? extends Throwable> expected) throws InterruptedException {
 		AtomicInteger completes = new AtomicInteger();
 		AtomicInteger stops = new AtomicInteger();
 		AtomicInteger errors = new AtomicInteger();
 		AtomicReference<Throwable> failure = new AtomicReference<>();
 		CountDownLatch latch = new CountDownLatch(1);
 
-		scanner.scan(closedRoot, new Scanner.ScanListener() {
+		scanner.scan(folder, new Scanner.ScanListener() {
 			@Override
 			public void onStart(DirectoryNode liveRoot) {
 			}
@@ -187,12 +311,13 @@ class ParallelDirectoryScannerLifecycleTest extends AbstractScannerLifecycleCont
 			}
 		});
 
-		assertTrue(latch.await(10, TimeUnit.SECONDS), "Expected onError for ClosedFileSystemException");
+		assertTrue(latch.await(10, TimeUnit.SECONDS), "Expected onError for " + expected);
 		assertTrue(scanner.awaitCoordinatorTermination(10, TimeUnit.SECONDS));
+		assertTrue(scanner.areWorkersTerminated());
 		assertEquals(0, completes.get());
 		assertEquals(0, stops.get());
 		assertEquals(1, errors.get());
-		assertInstanceOf(ClosedFileSystemException.class, failure.get());
+		assertInstanceOf(expected, failure.get());
 	}
 
 	@Test

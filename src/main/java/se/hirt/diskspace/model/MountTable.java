@@ -36,11 +36,15 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -133,20 +137,38 @@ public final class MountTable {
 		}
 		String[] f = line.split(" ", -1);
 		int sep = indexOfSeparator(f);
-		// Require the 6 fixed fields before '-', '-' itself, and exactly 3 trailing fields (fstype, source, superOpts).
-		if (sep < 6 || f.length != sep + 4) {
+		// Require the 6 fixed fields before '-', '-' itself, and at least 3 trailing fields (fstype, source, superOpts).
+		// Additional trailing space-separated tokens are accepted exclusively for WSL 9p drvfs superblock options, where
+		// the kernel prints literal spaces inside `aname=drvfs;path=C:\Program Files\...` while escaping mountPoint & source.
+		if (sep < 6 || f.length < sep + 4) {
 			throw new IOException("Malformed mountinfo line (invalid field count or '-' separator): " + line);
 		}
-		// Only mount_source (f[sep + 2]) may legitimately be empty in Linux mountinfo (e.g. mount -t tmpfs "" /mnt/x).
-		for (int i = 0; i < f.length; i++) {
+		// Only mount_source (f[sep + 2]) — or interior spaces inside a 9p drvfs superOpts tail — may be empty.
+		for (int i = 0; i <= sep + 3; i++) {
 			if (i != sep + 2 && f[i].isEmpty()) {
 				throw new IOException("Malformed mountinfo line (empty or double-spaced field): " + line);
+			}
+		}
+		String superOpts;
+		if (f.length == sep + 4) {
+			superOpts = f[sep + 3];
+		} else {
+			if (!"9p".equals(f[sep + 1]) || f[f.length - 1].isEmpty()) {
+				throw new IOException("Malformed mountinfo line (unexpected trailing tokens): " + line);
+			}
+			StringBuilder sb = new StringBuilder(f[sep + 3]);
+			for (int i = sep + 4; i < f.length; i++) {
+				sb.append(' ').append(f[i]);
+			}
+			superOpts = sb.toString();
+			if (!hasDrvfsSuperOption(superOpts)) {
+				throw new IOException("Malformed 9p mountinfo line (unexpected spaces in super options): " + line);
 			}
 		}
 		if (!isUnsignedDecimal(f[0]) || !isUnsignedDecimal(f[1]) || !isDevicePair(f[2])) {
 			throw new IOException("Malformed mountinfo IDs or major:minor device in line: " + line);
 		}
-		if (!isMountOptions(f[5]) || !isMountOptions(f[sep + 3])) {
+		if (!isMountOptions(f[5]) || !isMountOptions(superOpts)) {
 			throw new IOException("Invalid mount or superblock options in mountinfo line: " + line);
 		}
 		for (int i = 6; i < sep; i++) {
@@ -168,6 +190,10 @@ public final class MountTable {
 	private static boolean isMountOptions(String s) {
 		return "ro".equals(s) || "rw".equals(s)
 				|| (s.length() > 3 && (s.startsWith("ro,") || s.startsWith("rw,")));
+	}
+
+	private static boolean hasDrvfsSuperOption(String superOpts) {
+		return superOpts.startsWith("aname=drvfs;") || superOpts.contains(",aname=drvfs;");
 	}
 
 	private static boolean isUnsignedDecimal(String s) {
@@ -213,6 +239,94 @@ public final class MountTable {
 
 	private static boolean isLinux() {
 		return System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("linux");
+	}
+
+	/**
+	 * Classifies whether {@code directory} (already verified by the caller to be a non-symlink directory) is the active
+	 * mount point of a whole-volume, Btrfs-subvolume, or unsubsumed network-share mount on Linux according to
+	 * {@code /proc/self/mountinfo}.
+	 * <ul>
+	 *   <li>{@code Optional.of(true)} — {@code directory} is an active mount point whose {@code root} is the top of its
+	 *       filesystem/subvolume tree ({@code m.root().equals(m.treeRoot())}), or a remote network share not subsumed
+	 *       by an enclosing mount on the same device.</li>
+	 *   <li>{@code Optional.of(false)} — {@code directory} is not an active mount point, or is a directory bind mount
+	 *       of a subfolder within a larger filesystem/subvolume (so whole-volume {@code Free}/{@code Other} capacity
+	 *       must not drown the subfolder chart).</li>
+	 *   <li>{@code Optional.empty()} — non-Linux platform, or {@code /proc/self/mountinfo} could not be read/parsed.</li>
+	 * </ul>
+	 */
+	static Optional<Boolean> classifyVolumeRootMount(Path directory) {
+		if (!isLinux() || !Files.isReadable(LINUX_MOUNTINFO))
+			return Optional.empty();
+		try {
+			Path canonical = toRealPathOrNormalized(directory);
+			return classifyVolumeRootMount(canonical.toString(), readLines(LINUX_MOUNTINFO, fileNameCharset()));
+		} catch (IOException | RuntimeException e) {
+			LOG.fine(() -> "classifyVolumeRootMount could not read /proc/self/mountinfo: " + e);
+			return Optional.empty();
+		}
+	}
+
+	static Optional<Boolean> classifyVolumeRootMount(String targetMountPoint, List<String> lines) {
+		if (targetMountPoint == null || targetMountPoint.isEmpty() || lines == null)
+			return Optional.empty();
+		Map<String, MountInfo> activeByMountPoint = new LinkedHashMap<>();
+		for (String line : lines) {
+			MountInfo m = parseLine(line);
+			if (m != null && m.mountPoint().indexOf('\uFFFD') < 0 && m.mountPoint().startsWith("/")) {
+				// Later mounts at the same path shadow earlier overmounted entries.
+				activeByMountPoint.put(normalizeUnixPath(m.mountPoint()), m);
+			}
+		}
+		if (activeByMountPoint.isEmpty())
+			return Optional.empty();
+		String normalized = normalizeUnixPath(targetMountPoint);
+		if ("/".equals(normalized))
+			return Optional.of(Boolean.TRUE);
+		MountInfo m = activeByMountPoint.get(normalized);
+		if (m == null)
+			return Optional.of(Boolean.FALSE);
+		if (isNetworkFs(m.fsType()))
+			return Optional.of(!hasEnclosingMount(m, activeByMountPoint.values()));
+		return Optional.of(m.root().equals(m.treeRoot()));
+	}
+
+	private static Path toRealPathOrNormalized(Path directory) {
+		try {
+			return directory.toRealPath();
+		} catch (IOException | SecurityException e) {
+			return directory.toAbsolutePath().normalize();
+		}
+	}
+
+	private static boolean hasEnclosingMount(MountInfo target, Collection<MountInfo> activeMounts) {
+		for (MountInfo other : activeMounts) {
+			if (other == target)
+				continue;
+			if (other.device().equals(target.device())
+					&& other.treeRoot().equals(target.treeRoot())
+					&& isProperAncestor(other.root(), target.root())) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private static String normalizeUnixPath(String path) {
+		int end = path.length();
+		while (end > 1 && path.charAt(end - 1) == '/')
+			end--;
+		return end == path.length() ? path : path.substring(0, end);
+	}
+
+	private static boolean isNetworkFs(String fsType) {
+		if (fsType == null)
+			return false;
+		String t = fsType.toLowerCase(Locale.ROOT);
+		return t.contains("nfs") || t.contains("cifs") || t.contains("smb") || t.contains("afp")
+				|| t.contains("sshfs") || t.contains("webdav") || t.contains("davfs") || t.contains("ftp")
+				|| t.contains("ceph") || t.contains("gluster") || t.contains("lustre") || t.contains("afs")
+				|| t.contains("ncpfs");
 	}
 
 	/**

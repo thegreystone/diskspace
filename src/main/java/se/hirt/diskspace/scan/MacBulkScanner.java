@@ -36,7 +36,10 @@ import org.graalvm.nativeimage.c.type.CCharPointer;
 import org.graalvm.word.Pointer;
 import se.hirt.diskspace.model.DirectoryNode;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -50,6 +53,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
@@ -200,7 +204,7 @@ public final class MacBulkScanner implements Scanner {
 							fjp.invoke(new DirScanTask(rootPath, root, ctx));
 						} catch (Throwable t) {
 							if (!shouldStop()) {
-								failure = t;
+								failure = t instanceof UncheckedIOException io ? io.getCause() : t;
 							}
 						}
 					}
@@ -228,7 +232,11 @@ public final class MacBulkScanner implements Scanner {
 				return;
 			}
 			if (denied > 0) {
-				listener.onPermissionsDenied(denied);
+				try {
+					listener.onPermissionsDenied(denied);
+				} catch (RuntimeException e) {
+					LOG.log(Level.WARNING, "onPermissionsDenied listener threw", e);
+				}
 			}
 			if (stopped) {
 				ScanTiming.log(LOG, rootPath, root, startNanos, "bulk-stopped(" + parallelism + ")");
@@ -253,7 +261,9 @@ public final class MacBulkScanner implements Scanner {
 
 	@Override
 	public void cancel() {
-		outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_CANCELLED);
+		if (!outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_CANCELLED)) {
+			return;
+		}
 		ForkJoinPool p = pool;
 		if (p != null)
 			p.shutdownNow();
@@ -420,6 +430,20 @@ public final class MacBulkScanner implements Scanner {
 
 	// ── Per-directory scan task ───────────────────────────────────────────
 
+	/** A failed root is not a scan result. Keep accessible siblings when a descendant cannot be read. */
+	static void directoryFailure(String operation, Path dir, int errno, boolean root, LongAdder denied) {
+		boolean permission = errno == Darwin.EACCES || errno == 1 /* EPERM, including macOS privacy denials */;
+		if (root) {
+			String reason = operation + " failed (errno=" + errno + ")";
+			throw new UncheckedIOException(permission
+					? new AccessDeniedException(dir.toString(), null, reason)
+					: new IOException(reason + " for " + dir));
+		}
+		if (permission)
+			denied.increment();
+		LOG.fine(() -> operation + "(" + dir + ") failed errno=" + errno);
+	}
+
 	private final class DirScanTask extends RecursiveAction {
 		private final Path dir;
 		private final DirectoryNode node;
@@ -451,10 +475,8 @@ public final class MacBulkScanner implements Scanner {
 			}
 
 			if (fd < 0) {
-				if (openErr == Darwin.EACCES)
-					ctx.permDeniedCount.increment();
-				final int e = openErr;
-				LOG.fine(() -> "open(" + dir + ") failed errno=" + e);
+				if (!shouldStop())
+					directoryFailure("open", dir, openErr, node == ctx.rootNode, ctx.permDeniedCount);
 				node.markDone();
 				return;
 			}
@@ -500,7 +522,8 @@ public final class MacBulkScanner implements Scanner {
 						break;  // end of directory
 					if (count < 0) {
 						int err = Darwin.__error().read();
-						LOG.fine(() -> "getattrlistbulk(" + dir + ") errno=" + err);
+						if (!shouldStop())
+							directoryFailure("getattrlistbulk", dir, err, node == ctx.rootNode, ctx.permDeniedCount);
 						break;
 					}
 

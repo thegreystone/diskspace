@@ -277,7 +277,7 @@ final class FreedesktopTrash implements Capabilities.Trash {
 	 *   <li>On Linux (native-image and JVM), delegates to {@code renameat2(..., RENAME_NOREPLACE)}, which is a single
 	 *       kernel-atomic no-replace operation for files, symlinks, and directories alike.</li>
 	 *   <li>If {@code renameat2} is unavailable, uses {@code Files.createLink(dst, src)} + {@code Files.delete(src)}
-	 *       for non-directories on POSIX (since {@code link(2)} atomically fails with {@code EEXIST} and never
+	 *       for regular files on POSIX (since {@code link(2)} atomically fails with {@code EEXIST} and never
 	 *       replaces), and {@code Files.move(src, dst)} (without {@code ATOMIC_MOVE} or {@code REPLACE_EXISTING})
 	 *       otherwise.</li>
 	 * </ol>
@@ -286,7 +286,8 @@ final class FreedesktopTrash implements Capabilities.Trash {
 		if (atomicMover.tryMove(src, dst)) {
 			return;
 		}
-		if (POSIX_FS && !Files.isDirectory(src, LinkOption.NOFOLLOW_LINKS)) {
+		// On macOS, creating a hard link to a symlink can follow it. Move the symlink itself instead.
+		if (POSIX_FS && Files.isRegularFile(src, LinkOption.NOFOLLOW_LINKS)) {
 			try {
 				Files.createLink(dst, src);
 			} catch (UnsupportedOperationException e) {

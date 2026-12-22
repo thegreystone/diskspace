@@ -29,13 +29,17 @@
 package se.hirt.diskspace.scan;
 
 import org.graalvm.nativeimage.*;
+import org.graalvm.nativeimage.c.function.CFunction;
+import org.graalvm.nativeimage.c.function.CFunction.Transition;
 import org.graalvm.nativeimage.c.type.CCharPointer;
 import org.graalvm.nativeimage.c.type.CIntPointer;
 import org.graalvm.nativeimage.c.type.WordPointer;
 import org.graalvm.word.Pointer;
+import org.graalvm.word.PointerBase;
 import org.graalvm.word.WordFactory;
 import se.hirt.diskspace.scan.Win32.HANDLE;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.logging.Logger;
 
@@ -56,6 +60,62 @@ public final class WindowsElevation {
 	private static final Logger LOG = Logger.getLogger(WindowsElevation.class.getName());
 
 	private WindowsElevation() {
+	}
+
+	// Declared here rather than in Win32 so that the command-line fix stays out of that file.
+	@CFunction(value = "GetCommandLineW", transition = Transition.NO_TRANSITION)
+	static native CCharPointer GetCommandLineW();
+
+	@CFunction(value = "CommandLineToArgvW", transition = Transition.NO_TRANSITION)
+	static native WordPointer CommandLineToArgvW(CCharPointer command, CIntPointer count);
+
+	@CFunction(value = "LocalFree", transition = Transition.NO_TRANSITION)
+	static native PointerBase LocalFree(PointerBase memory);
+
+	/**
+	 * The process arguments as Windows received them, on both sides of a UAC relaunch. The C runtime entry point that
+	 * native-image uses narrows the command line to the ANSI code page and expands {@code *} and {@code ?}, so a
+	 * folder name outside ASCII can reach {@code main} damaged or replaced by other existing paths.
+	 * {@code GetCommandLineW} is not affected.
+	 */
+	public static String[] nativeArguments() {
+		if (!isAvailable())
+			throw new IllegalStateException("The Windows native command line is unavailable");
+		CIntPointer count = StackValue.get(CIntPointer.class);
+		WordPointer argv = CommandLineToArgvW(GetCommandLineW(), count);
+		if (argv.isNull())
+			throw new IllegalArgumentException("Windows could not decode the command line");
+		try {
+			List<String> arguments = new ArrayList<>();
+			for (int i = 1; i < count.read(); i++) {
+				Pointer p = argv.read(i);
+				StringBuilder text = new StringBuilder();
+				for (int offset = 0; ; offset += 2) {
+					char c = (char) p.readShort(offset);
+					if (c == 0)
+						break;
+					text.append(c);
+				}
+				arguments.add(text.toString());
+			}
+			return withoutRuntimeOptions(arguments);
+		} finally {
+			LocalFree(argv);
+		}
+	}
+
+	/**
+	 * Drops what the native-image runtime consumes before {@code main} runs: {@code -D<key>=<value>},
+	 * {@code -XX:...} and the {@code -Xmx}, {@code -Xms}, {@code -Xmn} and {@code -Xss} sizes. The runtime takes
+	 * these at any position, also after {@code --}, so the same holds here.
+	 */
+	static String[] withoutRuntimeOptions(List<String> arguments) {
+		return arguments.stream().filter(arg -> !isRuntimeOption(arg)).toArray(String[]::new);
+	}
+
+	private static boolean isRuntimeOption(String arg) {
+		return arg.startsWith("-D") && arg.indexOf('=') > 0 || arg.startsWith("-XX:") || arg.startsWith("-Xmx")
+				|| arg.startsWith("-Xms") || arg.startsWith("-Xmn") || arg.startsWith("-Xss");
 	}
 
 	// ── Win32 constants ───────────────────────────────────────────────────
@@ -128,13 +188,12 @@ public final class WindowsElevation {
 	 * successful return so the user isn't left with two windows.
 	 */
 	public static boolean relaunchElevated() {
-		return relaunchElevated(List.of());
+		return relaunchElevated(null);
 	}
 
 	/**
 	 * Spawns a new copy of the current process via {@code ShellExecuteW} with the {@code "runas"} verb, explicitly
-	 * forwarding {@code args} when non-empty (falling back to {@link ProcessHandle.Info#arguments()} when {@code args}
-	 * is empty, since GraalVM native-image on Windows does not always populate {@code ProcessHandle} argv).
+	 * forwarding {@code args} even when empty. Only the no-argument overload requests the original process arguments.
 	 */
 	public static boolean relaunchElevated(List<String> args) {
 		if (!isAvailable())
@@ -145,9 +204,7 @@ public final class WindowsElevation {
 			LOG.warning("relaunchElevated: ProcessHandle.command() unavailable; cannot self-relaunch");
 			return false;
 		}
-		String params = (args != null && !args.isEmpty())
-				? joinArgs(args)
-				: info.arguments().map(a -> joinArgs(List.of(a))).orElse("");
+		String params = relaunchParameters(args, info);
 		LOG.fine(() -> "relaunchElevated: ShellExecute runas cmd=" + cmd + " params=" + params);
 
 		CCharPointer verb = Win32.allocWideString("runas");
@@ -172,23 +229,36 @@ public final class WindowsElevation {
 		}
 	}
 
+	static String relaunchParameters(List<String> args, ProcessHandle.Info info) {
+		return args != null ? joinArgs(args) : info.arguments().map(a -> joinArgs(List.of(a))).orElse("");
+	}
+
 	/**
-	 * Quoting that's just-good-enough for re-passing argv through {@code ShellExecute}'s {@code lpParameters}. Wraps
-	 * anything containing whitespace or quotes in double quotes with internal quotes escaped. Skips empty args.
+	 * Encode ShellExecuteW parameters for the Windows C runtime. Backslashes are literal except immediately
+	 * before a quote, including the closing quote of a path that ends in a separator.
 	 */
-	private static String joinArgs(List<String> args) {
+	static String joinArgs(List<String> args) {
 		StringBuilder sb = new StringBuilder();
 		for (String a : args) {
-			if (a == null || a.isEmpty())
-				continue;
 			if (sb.length() > 0)
 				sb.append(' ');
-			boolean needsQuote = a.indexOf(' ') >= 0 || a.indexOf('\t') >= 0 || a.indexOf('"') >= 0;
-			if (needsQuote) {
-				sb.append('"').append(a.replace("\"", "\\\"")).append('"');
-			} else {
+			if (!a.isEmpty() && a.indexOf(' ') < 0 && a.indexOf('\t') < 0 && a.indexOf('"') < 0) {
 				sb.append(a);
+				continue;
 			}
+			sb.append('"');
+			int slashes = 0;
+			for (int i = 0; i < a.length(); i++) {
+				char c = a.charAt(i);
+				if (c == '\\') {
+					slashes++;
+					continue;
+				}
+				sb.repeat('\\', c == '"' ? 2 * slashes + 1 : slashes);
+				sb.append(c);
+				slashes = 0;
+			}
+			sb.repeat('\\', 2 * slashes).append('"');
 		}
 		return sb.toString();
 	}

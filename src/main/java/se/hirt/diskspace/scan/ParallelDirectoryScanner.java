@@ -31,7 +31,9 @@ package se.hirt.diskspace.scan;
 import se.hirt.diskspace.model.DirectoryNode;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
@@ -163,7 +165,7 @@ public final class ParallelDirectoryScanner implements Scanner {
 							fjp.invoke(new DirScanTask(rootPath, root, ctx));
 						} catch (Throwable t) {
 							if (!shouldStop()) {
-								failure = t;
+								failure = t instanceof UncheckedIOException io ? io.getCause() : t;
 							}
 						}
 					}
@@ -191,7 +193,11 @@ public final class ParallelDirectoryScanner implements Scanner {
 				return;
 			}
 			if (denied > 0) {
-				listener.onPermissionsDenied(denied);
+				try {
+					listener.onPermissionsDenied(denied);
+				} catch (RuntimeException e) {
+					LOG.log(Level.WARNING, "onPermissionsDenied listener threw", e);
+				}
 			}
 			if (stopped) {
 				ScanTiming.log(LOG, rootPath, root, startNanos, strategy + "-stopped(" + parallelism + ")");
@@ -216,7 +222,9 @@ public final class ParallelDirectoryScanner implements Scanner {
 
 	@Override
 	public void cancel() {
-		outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_CANCELLED);
+		if (!outcome.compareAndSet(OUTCOME_RUNNING, OUTCOME_CANCELLED)) {
+			return;
+		}
 		ForkJoinPool p = pool;
 		if (p != null)
 			p.shutdownNow();
@@ -324,11 +332,19 @@ public final class ParallelDirectoryScanner implements Scanner {
 						break;
 					processEntry(entry, subTasks);
 				}
-			} catch (AccessDeniedException ade) {
-				ctx.permDeniedCount.increment();
-			} catch (IOException ignore) {
-				// Directory not readable; skip.
+			} catch (IOException | DirectoryIteratorException e) {
+				IOException cause = e instanceof DirectoryIteratorException iterator
+						? iterator.getCause() : (IOException) e;
+				// A partial or unreadable root must never look like a successful empty scan.
+				if (node == ctx.rootNode)
+					throw new UncheckedIOException(cause);
+				if (cause instanceof AccessDeniedException)
+					ctx.permDeniedCount.increment();
+				// Other inaccessible descendants remain best-effort.
 			} catch (Throwable t) {
+				// VM failures invalidate the entire scan, even while listing a descendant.
+				if (node == ctx.rootNode || t instanceof VirtualMachineError)
+					throw t;
 				LOG.log(Level.FINE, "Unexpected error listing " + dir, t);
 			}
 

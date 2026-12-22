@@ -65,6 +65,9 @@ public final class App extends Application {
 	private static final long MAIN_START_NANOS = System.nanoTime();
 
 	private static volatile MainWindow mainWindow;
+	// Native macOS starts App directly, without JavaFX Application.Parameters.
+	private static volatile LaunchArguments launchArguments = LaunchArguments.parse();
+	private static volatile String launchMessage;
 	private static volatile boolean shuttingDown;
 	private static volatile jdk.jfr.Recording activeRecording;
 	/**
@@ -84,7 +87,9 @@ public final class App extends Application {
 		hostServices = getHostServices();
 		ColorScheme scheme = Theme.current();
 
-		MainWindow main = new MainWindow(scheme);
+		MainWindow main = new MainWindow(scheme, launchArguments.folders());
+		if (launchMessage != null)
+			main.showLaunchMessage(launchMessage);
 		mainWindow = main;
 		Scene scene = new Scene(main.getRoot(), 1100, 700);
 		scene.setFill(scheme.background());
@@ -112,7 +117,8 @@ public final class App extends Application {
 		// On Windows, offer to relaunch elevated so the MFT scanner becomes available.
 		// Defer until after the main window is on screen so the dialog parents to it
 		// rather than appearing standalone before anything has rendered.
-		Platform.runLater(this::maybeOfferElevation);
+		if (launchMessage == null)
+			Platform.runLater(this::maybeOfferElevation);
 	}
 
 	/**
@@ -196,7 +202,7 @@ public final class App extends Application {
 		if (Settings.get().elevationChoice() != Settings.ElevationChoice.ALWAYS)
 			return false;
 		Logger.getLogger("se.hirt.diskspace").info("Auto-elevating at startup (windows.elevation.choice=ALWAYS)");
-		return elev.relaunchElevated();
+		return elev.relaunchElevated(launchArguments.relaunchArguments());
 	}
 
 	/**
@@ -205,7 +211,7 @@ public final class App extends Application {
 	 * and stay open with the fallback scanner. Must be called on the FX thread (it may show a dialog).
 	 */
 	public static void relaunchElevatedNow() {
-		if (Capabilities.ELEVATION.relaunchElevated()) {
+		if (Capabilities.ELEVATION.relaunchElevated(launchArguments.relaunchArguments())) {
 			requestQuit();
 		} else {
 			// User declined UAC, or the spawn failed for some other reason. Stay open.
@@ -310,9 +316,45 @@ public final class App extends Application {
 	private static final Path TEMP_DIR = resolveTempDir();
 
 	public static void main(String[] args) {
-		applyDebugFlagIfPresent(args);
+		try {
+			args = Capabilities.ELEVATION.launchArguments(args);
+			if (LaunchArguments.hasOption(args, "--help") || LaunchArguments.hasOption(args, "-h")) {
+				System.out.println(LaunchArguments.USAGE);
+				if (!System.out.checkError())
+					return;
+				launchMessage = LaunchArguments.USAGE;
+			} else {
+				launchArguments = LaunchArguments.parse(args);
+			}
+		} catch (IllegalArgumentException e) {
+			System.err.println(e.getMessage());
+			System.err.println(LaunchArguments.USAGE);
+			if (LaunchArguments.hasOption(args, "--scan-report")) {
+				System.exit(2);
+				return;
+			}
+			launchMessage = e.getMessage() + "\n\n" + LaunchArguments.USAGE;
+		}
+		if (launchArguments.debug())
+			applyDebugFlag();
 		installCrashHandler();
 		configureLoggingFromSystemProperty();
+		// A UAC relaunch would detach the report from the caller's stdout and exit code.
+		if (launchArguments.report()) {
+			Capabilities.ELEVATION.dropToBackupPrivileges();
+			int status;
+			try {
+				maybeStartJfrRecording();
+				var stdout = new java.io.PrintStream(System.out, true, java.nio.charset.StandardCharsets.UTF_8);
+				status = ScanReport.run(launchArguments.folders().getFirst(), stdout, System.err);
+			} finally {
+				stopJfrRecording();
+				flushAndCloseLogHandlers();
+			}
+			if (status != 0)
+				System.exit(status);
+			return;
+		}
 		Logger.getLogger("se.hirt.diskspace")
 				.info(() -> String.format("DiskSpace main entered (%d ms since process start)",
 						(System.nanoTime() - MAIN_START_NANOS) / 1_000_000));
@@ -320,7 +362,7 @@ public final class App extends Application {
 		// any UI (so no un-elevated window flashes up first) and exit this copy. Done here rather than after launch()
 		// for exactly that reason. The elevated copy re-enters main() already elevated, so this short-circuits and it
 		// proceeds normally — no relaunch loop. A declined UAC / failed spawn falls through to a normal un-elevated run.
-		if (maybeAutoElevateAtStartup())
+		if (launchMessage == null && maybeAutoElevateAtStartup())
 			return;
 		// Defense-in-depth: if we're running elevated, irreversibly shed every privilege except the backup-read ones
 		// the MFT scanner needs, so a dormant admin privilege (SeDebug/SeRestore/SeTakeOwnership/…) can't be enabled
@@ -359,16 +401,7 @@ public final class App extends Application {
 	 *                                             NOT `exec.args` which belongs to the exec plugin)
 	 * </pre>
 	 */
-	private static void applyDebugFlagIfPresent(String[] args) {
-		boolean debug = false;
-		for (String a : args) {
-			if ("-debug".equals(a) || "--debug".equals(a)) {
-				debug = true;
-				break;
-			}
-		}
-		if (!debug)
-			return;
+	private static void applyDebugFlag() {
 		if (System.getProperty("diskspace.log.level") == null) {
 			System.setProperty("diskspace.log.level", "FINE");
 		}
@@ -380,7 +413,7 @@ public final class App extends Application {
 
 	/**
 	 * Starts a JFR recording programmatically when {@code -Ddiskspace.jfr.file=PATH} is set on the command line —
-	 * typically from the {@code -debug} shorthand wired up in {@link #applyDebugFlagIfPresent(String[])}, but also
+	 * typically from the {@code -debug} shorthand wired up in {@link #applyDebugFlag()}, but also
 	 * usable directly.
 	 * <p>HotSpot and the macOS and Linux native build profiles support recording. Dump-on-exit is enabled and
 	 * {@link #requestQuit()} also stops and closes the recording explicitly so it flushes deterministically.

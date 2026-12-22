@@ -48,6 +48,7 @@ import javafx.stage.Window;
 import javafx.util.Duration;
 import se.hirt.diskspace.model.StorageProfile;
 import se.hirt.diskspace.model.Volume;
+import se.hirt.diskspace.platform.Capabilities;
 import se.hirt.diskspace.scan.ScanStrategy;
 import se.hirt.diskspace.scan.Scanner;
 import se.hirt.diskspace.settings.Settings;
@@ -219,6 +220,12 @@ public final class PickerView {
 		Region spacer = new Region();
 		HBox.setHgrow(spacer, Priority.ALWAYS);
 		HBox chooseRow = new HBox(choose, spacer, strategyLabel);
+		if (!Capabilities.ELEVATION.isElevated()) {
+			Label dropHint = new Label("or drop folders here");
+			HBox.setMargin(dropHint, new Insets(0, 0, 0, 12));
+			styleRefreshers.add(() -> dropHint.setTextFill(this.scheme.textMuted()));
+			chooseRow.getChildren().add(1, dropHint);
+		}
 		chooseRow.setAlignment(Pos.CENTER_LEFT);
 		chooseRow.setPadding(new Insets(20, 0, 0, 0));
 
@@ -932,11 +939,11 @@ public final class PickerView {
 		switch (s) {
 		case AUTO -> sb.append("Pick the fastest available scanner per disk.\n")
 				.append("NTFS on Windows with admin uses the MFT scanner;\n")
-				.append("local volumes on macOS use the bulk scanner; everything\n")
-				.append("else falls back to parallel walking sized to the profile.");
-		case BULK -> sb.append("Force the macOS bulk scanner (getattrlistbulk).\n")
-				.append("Falls back to parallel walking on non-Mac builds or\n")
-				.append("network volumes where per-syscall amortisation loses.");
+				.append("local volumes on macOS and Linux use the bulk scanner;\n")
+				.append("everything else falls back to parallel walking sized to the profile.");
+		case BULK -> sb.append("Force the native bulk scanner (getattrlistbulk on macOS,\n")
+				.append("getdents64 + statx on Linux). Falls back to parallel walking\n")
+				.append("on unsupported builds or network volumes.");
 		case MFT -> sb.append("Force the MFT scanner. Falls back to parallel walking\n")
 				.append("when the volume isn't NTFS or the process isn't elevated.");
 		case PARALLEL -> sb.append("Always use the parallel directory-walking scanner with\n")

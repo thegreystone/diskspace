@@ -34,6 +34,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledOnOs;
@@ -255,6 +256,9 @@ class MountTableTest {
 		lines.add("51 29 0:4 net:[4026531840] /run/netns/blue rw - nsfs nsfs rw");
 		// Empty mount_source (e.g. `mount -t tmpfs "" /mnt/empty-src`) produces two spaces between fstype and superOpts:
 		lines.add("412 30 0:58 / /mnt/empty-src rw,relatime shared:230 - tmpfs  rw,inode64");
+		// WSL2 9p drvfs superblock options containing a literal space inside `path=C:\Program Files\Docker`:
+		lines.add("558 453 0:154 / /mnt/example rw,noatime - 9p C:\\134Program\\040Files\\134Docker "
+				+ "rw,dirsync,aname=drvfs;path=C:\\Program Files\\Docker;symlinkroot=/mnt/,mmap,access=client,msize=65536,trans=fd,rfd=7,wfd=7");
 
 		var active = MountTable.parseActiveMountPoints(lines);
 		assertTrue(active.contains(Path.of("/").toAbsolutePath().normalize()));
@@ -267,6 +271,7 @@ class MountTableTest {
 		assertTrue(active.contains(Path.of("/tmp").toAbsolutePath().normalize()));
 		assertTrue(active.contains(Path.of("/run/netns/blue").toAbsolutePath().normalize()));
 		assertTrue(active.contains(Path.of("/mnt/empty-src").toAbsolutePath().normalize()));
+		assertTrue(active.contains(Path.of("/mnt/example").toAbsolutePath().normalize()));
 	}
 
 	@Test
@@ -286,6 +291,15 @@ class MountTableTest {
 				List.of("20 10 8:1 / /this rw rw - ext4 /dev/sda rw")));
 		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
 				List.of("20 10 8:1 / /mnt/disk rw - ext4 /dev/sda badopts")));
+		// Extra trailing tokens on non-9p or unescaped spaces in 9p mount_source must still fail closed:
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("20 10 8:1 / /mnt/disk rw - ext4 /dev/sda rw extra")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("558 453 0:154 / /mnt/example rw - 9p C:\\Program Files\\Docker rw,aname=drvfs;path=C:\\Program Files\\Docker;")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("558 453 0:154 / /mnt/example rw - 9p share rw,trans=tcp extra")));
+		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
+				List.of("558 453 0:154 / /mnt/example rw - 9p share rw,foo=aname=drvfs;bar extra")));
 
 		// Mixed valid root + single-space malformed mount path must reject the entire read:
 		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(List.of(
@@ -307,5 +321,60 @@ class MountTableTest {
 		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(
 				List.of("20 10 8 / /mnt/disk rw - ext4 /dev/sda rw")));
 		assertThrows(IOException.class, () -> MountTable.parseActiveMountPoints(List.of()));
+	}
+
+	@Test
+	void classifyVolumeRootMountDistinguishesWholeVolumesSubvolumesNetworkSharesAndDirectoryBinds() {
+		// Whole filesystems (including second mounts of the same block device):
+		assertEquals(Optional.of(true), MountTable.classifyVolumeRootMount("/", UBUNTU_DESKTOP));
+		assertEquals(Optional.of(true), MountTable.classifyVolumeRootMount("/boot/efi", UBUNTU_DESKTOP));
+		assertEquals(Optional.of(true), MountTable.classifyVolumeRootMount("/repositories", UBUNTU_DESKTOP));
+		assertEquals(Optional.of(true), MountTable.classifyVolumeRootMount("/repositories/", UBUNTU_DESKTOP));
+		assertEquals(Optional.of(true), MountTable.classifyVolumeRootMount("/mnt/repos-again", UBUNTU_DESKTOP));
+		assertEquals(Optional.of(true), MountTable.classifyVolumeRootMount("/run/media/me/USB STICK", UBUNTU_DESKTOP));
+		assertEquals(Optional.of(true), MountTable.classifyVolumeRootMount("/mnt/My Disk", UBUNTU_DESKTOP));
+		assertEquals(Optional.of(true), MountTable.classifyVolumeRootMount("/media/veracrypt1", UBUNTU_DESKTOP));
+
+		// Directory bind mounts (both same-device and cross-device) and ordinary unmounted subfolders:
+		assertEquals(Optional.of(false), MountTable.classifyVolumeRootMount("/srv/projects", UBUNTU_DESKTOP));
+		assertEquals(Optional.of(false), MountTable.classifyVolumeRootMount("/home/me/git", UBUNTU_DESKTOP));
+		assertEquals(Optional.of(false), MountTable.classifyVolumeRootMount("/var/lib/docker/volumes", UBUNTU_DESKTOP));
+		assertEquals(Optional.of(false), MountTable.classifyVolumeRootMount("/home/me/Downloads", UBUNTU_DESKTOP));
+
+		// Btrfs subvolumes qualify; a directory bind within a subvolume does not:
+		List<String> btrfs = List.of(
+				"30 1 0:31 /@ / rw,relatime shared:1 - btrfs /dev/nvme0n1p2 rw,ssd,subvolid=256,subvol=/@",
+				"31 30 0:31 /@home /home rw,relatime shared:2 - btrfs /dev/nvme0n1p2 rw,ssd,subvolid=257,subvol=/@home",
+				"33 31 0:31 /@home/me/data /srv/data rw shared:2 - btrfs /dev/nvme0n1p2 rw,subvolid=257,subvol=/@home");
+		assertEquals(Optional.of(true), MountTable.classifyVolumeRootMount("/home", btrfs));
+		assertEquals(Optional.of(false), MountTable.classifyVolumeRootMount("/srv/data", btrfs));
+
+		// Container bind mount of a host folder (where the host partition root is not mounted in the namespace):
+		List<String> container = List.of(
+				"60 1 0:50 / / rw,relatime - overlay overlay rw,lowerdir=/l,upperdir=/u,workdir=/w",
+				"95 60 259:2 /home/marcus/diskspace /workspace rw,relatime - ext4 /dev/nvme0n1p2 rw");
+		assertEquals(Optional.of(false), MountTable.classifyVolumeRootMount("/workspace", container));
+
+		// Remote network share with server export path in field 4 qualifies unless subsumed by an enclosing mount:
+		List<String> nfs = List.of(
+				"30 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw",
+				"90 30 0:95 /export/team /mnt/nas rw - nfs4 10.0.0.5:/export/team rw",
+				"91 30 0:95 /export/team/sub /mnt/nas-sub rw - nfs4 10.0.0.5:/export/team/sub rw");
+		assertEquals(Optional.of(true), MountTable.classifyVolumeRootMount("/mnt/nas", nfs));
+		assertEquals(Optional.of(false), MountTable.classifyVolumeRootMount("/mnt/nas-sub", nfs));
+
+		// Overmounts: latest active mount at the path wins.
+		List<String> overmounts = List.of(
+				"30 1 259:2 / / rw - ext4 /dev/nvme0n1p2 rw",
+				"40 30 8:1 / /mnt/over rw - ext4 /dev/sda1 rw",
+				"41 40 259:2 /home/me/sub /mnt/over rw - ext4 /dev/nvme0n1p2 rw",
+				"42 30 259:2 /home/me/sub /mnt/over2 rw - ext4 /dev/nvme0n1p2 rw",
+				"43 42 8:17 / /mnt/over2 rw - ext4 /dev/sdb1 rw");
+		assertEquals(Optional.of(false), MountTable.classifyVolumeRootMount("/mnt/over", overmounts));
+		assertEquals(Optional.of(true), MountTable.classifyVolumeRootMount("/mnt/over2", overmounts));
+
+		// Empty / unparseable mountinfo returns Optional.empty() so callers fall back to unix:dev:
+		assertEquals(Optional.empty(), MountTable.classifyVolumeRootMount("/mnt/disk", List.of()));
+		assertEquals(Optional.empty(), MountTable.classifyVolumeRootMount("/mnt/disk", List.of("garbage")));
 	}
 }
