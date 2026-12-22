@@ -111,6 +111,61 @@ public final class Win32 {
 	@CFunction(value = "GetDriveTypeW", transition = Transition.NO_TRANSITION)
 	public static native int GetDriveTypeW(CCharPointer lpRootPathName);
 
+	/**
+	 * Writes what the MS-DOS device name {@code lpDeviceName} ({@code "E:"}, without a trailing backslash) currently
+	 * maps to into {@code lpTargetPath}: {@code \Device\HarddiskVolume3} for a volume, {@code \??\C:\folder} for a
+	 * {@code subst} drive, {@code \Device\LanmanRedirector\...} for a mapped share. The current mapping is the first
+	 * null-terminated string; older definitions of the same name may follow it, and one more null ends the list.
+	 * {@code ucchMax} is the buffer size in {@code wchar_t}s. Returns the number of {@code wchar_t}s stored, or 0 on
+	 * failure (a name with no mapping fails with {@code ERROR_FILE_NOT_FOUND}). This is a lookup in the object
+	 * manager's namespace; the device behind the name is not opened.
+	 */
+	@CFunction(value = "QueryDosDeviceW", transition = Transition.NO_TRANSITION)
+	public static native int QueryDosDeviceW(CCharPointer lpDeviceName, PointerBase lpTargetPath, int ucchMax);
+
+	// ── kernel32, for calls that may block ────────────────────────────────
+
+	/**
+	 * Some of the file calls above, bound a second time with the default {@link Transition#TO_NATIVE} transition. A
+	 * thread inside a {@code NO_TRANSITION} call counts as running Java code, so the garbage collector waits for it:
+	 * one call that hangs on a share that has gone away, or on a folder a sync provider has to fetch first, stops every
+	 * thread of the app, the UI included. With {@code TO_NATIVE} the thread is marked as being in native code for the
+	 * duration of the call and nothing waits for it.
+	 * <p>
+	 * Use these for paths the user picked, where the device behind them is unknown, and for the calls a scan repeats
+	 * for every directory, which a slow or sleeping disk can hold up. Call each from a method that does
+	 * nothing but make the call (see the kernel32 comment above for why), and do not read {@link #GetLastError()}
+	 * afterwards: returning to Java can involve system calls of its own, which may have replaced the value.
+	 */
+	@Platforms(Platform.WINDOWS.class)
+	public static final class Blocking {
+
+		private Blocking() {
+		}
+
+		@CFunction(value = "CreateFileW")
+		public static native HANDLE CreateFileW(
+				CCharPointer lpFileName, int dwDesiredAccess, int dwShareMode, PointerBase lpSecurityAttributes,
+				int dwCreationDisposition, int dwFlagsAndAttributes, HANDLE hTemplateFile);
+
+		@CFunction(value = "CloseHandle")
+		public static native int CloseHandle(HANDLE hObject);
+
+		@CFunction(value = "DeviceIoControl")
+		public static native int DeviceIoControl(
+				HANDLE hDevice, int dwIoControlCode, PointerBase lpInBuffer, int nInBufferSize, PointerBase lpOutBuffer,
+				int nOutBufferSize, CIntPointer lpBytesReturned, PointerBase lpOverlapped);
+
+		@CFunction(value = "OpenFileById")
+		public static native HANDLE OpenFileById(
+				HANDLE hVolumeHint, PointerBase lpFileId, int dwDesiredAccess, int dwShareMode,
+				PointerBase lpSecurityAttributes, int dwFlagsAndAttributes);
+
+		@CFunction(value = "GetFileInformationByHandleEx")
+		public static native int GetFileInformationByHandleEx(
+				HANDLE hFile, int FileInformationClass, PointerBase lpFileInformation, int dwBufferSize);
+	}
+
 	// ── advapi32 ──────────────────────────────────────────────────────────
 
 	@CFunction(value = "OpenProcessToken", transition = Transition.NO_TRANSITION)
