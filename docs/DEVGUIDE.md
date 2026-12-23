@@ -74,7 +74,7 @@ The native executable is written to `target/native/DiskSpace` (`target\native\Di
 - **macOS**: wrap the bare executable in `DiskSpace.app` and a compressed `.dmg` before launching (Glass asks macOS for
   the bundle's application name at startup, and Apple Silicon requires at least an ad-hoc signature):
   ```bash
-  scripts/package-macos.sh --version 0.3.5
+  scripts/package-macos.sh --version 0.4.0
   open target/DiskSpace.app
   ```
 - **Windows**: [`scripts/build-native.ps1`](../scripts/build-native.ps1) (and its wrapper
@@ -379,7 +379,7 @@ GUI session to drive SimplySign).
 3. Run (using `.cmd` so default PowerShell execution policy never gets in the way):
 
    ```powershell
-   .\scripts\sign-release.cmd -Tag v0.3.5
+   .\scripts\sign-release.cmd -Tag v0.4.0
    ```
 
    ~30 seconds. The script signs the bare exe, builds and signs the installer, and uploads both
