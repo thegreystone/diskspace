@@ -46,7 +46,7 @@ anyway**. Approve the UAC prompt that follows.
 ### PowerShell alternative (skips the Edge UI entirely)
 
 ```powershell
-$url = "https://github.com/thegreystone/diskspace/releases/latest/download/diskspace-0.4.0-windows-x86_64-setup.exe"
+$url = "https://github.com/thegreystone/diskspace/releases/latest/download/diskspace-1.0.0-windows-x86_64-setup.exe"
 $out = "$env:USERPROFILE\Downloads\diskspace-setup.exe"
 Invoke-WebRequest -Uri $url -OutFile $out
 Unblock-File $out         # clears the "downloaded from internet" mark so the OS doesn't re-warn

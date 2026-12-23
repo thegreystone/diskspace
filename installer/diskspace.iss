@@ -5,12 +5,12 @@
 ;
 ; Local build examples:
 ;   scripts\build-native -BuildInstaller
-;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyVersion=0.4.0 installer\diskspace.iss
+;   "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /DMyVersion=1.0.0 installer\diskspace.iss
 ; Release signing + installer build:
-;   scripts\sign-release -Tag v0.4.0
+;   scripts\sign-release -Tag v1.0.0
 
 #ifndef MyVersion
-  #define MyVersion "0.4.0"
+  #define MyVersion "1.0.0"
 #endif
 
 ; Strip any pre-release suffix (e.g. "-SNAPSHOT") for Win32 numeric VersionInfoVersion.
