@@ -545,18 +545,21 @@ public final class DiskView {
 						highlightRedrawPending = true;
 						Platform.runLater(() -> {
 							highlightRedrawPending = false;
-							if (!closed)
+							if (!closed && (!currentVisualization.isAnimating()
+									|| currentVisualization == voronoi && voronoi.isWaitingForFiles()))
 								redrawWith("table-highlight");
 						});
 					}
 
 					@Override
 					public void filesLoaded() {
+						boolean wasWaiting = currentVisualization == voronoi && voronoi.isWaitingForFiles();
 						refreshTable();
 						if (!scanning && currentVisualization.isAnimating())
 							currentVisualization.refreshAnimationTarget(canvas.getWidth(), canvas.getHeight(),
 									buildRenderContext(activeScanState));
-						redrawWith("files-loaded");
+						if (!currentVisualization.isAnimating() || wasWaiting)
+							redrawWith("files-loaded");
 					}
 
 					@Override
@@ -604,6 +607,7 @@ public final class DiskView {
 		stagingTray.items().addListener((ListChangeListener<StagedItem>) c -> {
 			updateStagingVisibility();
 			contentsPane.refreshCells();
+			sunburst.refreshAnimationColors();
 			redrawWith("staging");
 		});
 
@@ -623,6 +627,7 @@ public final class DiskView {
 					return;
 				lastTickNanos = now;
 				nodeColors.stabilizeFinalizedTopLevels();
+				sunburst.refreshAnimationColors();
 				refreshTable();
 				stagingTray.refreshLive();
 				if (!currentVisualization.isAnimating())
@@ -1433,6 +1438,7 @@ public final class DiskView {
 					// overtook it. Same for the top-level palette allocation: redo it in final-size order so the
 					// largest top-level family gets its hashed index first.
 					nodeColors.onScanComplete();
+					sunburst.refreshAnimationColors();
 					voronoi.layoutWillChange();
 					refreshTable();
 					redrawWith("scan-complete");
@@ -1461,6 +1467,7 @@ public final class DiskView {
 					ProgressSnapshot p = runState.progress;
 					telemetry.commitScan(partialRoot, p.files(), p.bytes(), runState.permDeniedCount, "stopped");
 					nodeColors.onScanComplete();
+					sunburst.refreshAnimationColors();
 					voronoi.layoutWillChange();
 					refreshTable();
 					redrawWith("scan-stopped");
@@ -1490,6 +1497,7 @@ public final class DiskView {
 					strategyBadgeTooltip.setText(t + "\nPress R to scan again.");
 					strategyBadge.setVisible(true);
 					nodeColors.onScanComplete();
+					sunburst.refreshAnimationColors();
 					voronoi.layoutWillChange();
 					runState.progress = new ProgressSnapshot(p.files(), p.bytes(), "Scan failed: " + t.getMessage());
 					refreshTable();
@@ -1820,6 +1828,7 @@ public final class DiskView {
 			fresh.onScanComplete();
 		}
 		nodeColors = fresh;
+		sunburst.refreshAnimationColors();
 		// Breadcrumb labels capture scheme colours at construction — rebuild so existing crumbs pick up the new
 		// scheme. New hovers would refresh themselves via crumbStyle, but the at-rest visuals would otherwise stay
 		// stuck on the old palette.
@@ -1861,6 +1870,7 @@ public final class DiskView {
 			fresh.onScanComplete();
 		}
 		nodeColors = fresh;
+		sunburst.refreshAnimationColors();
 		// Table swatches are repainted from the cell factory on the next refresh; the canvas needs an explicit redraw.
 		contentsPane.refreshCells();
 		redrawWith("coloring-change");
@@ -1968,6 +1978,7 @@ public final class DiskView {
 		GraphicsContext g = canvas.getGraphicsContext2D();
 		double w = canvas.getWidth();
 		double h = canvas.getHeight();
+		g.clearRect(0, 0, w, h);
 		g.setFill(scheme.background());
 		g.fillRect(0, 0, w, h);
 

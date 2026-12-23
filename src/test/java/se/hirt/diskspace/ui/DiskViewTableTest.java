@@ -29,6 +29,7 @@
 package se.hirt.diskspace.ui;
 
 import javafx.application.Platform;
+import javafx.collections.ListChangeListener;
 import javafx.scene.control.Label;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TablePosition;
@@ -785,6 +786,55 @@ class DiskViewTableTest {
 				return null;
 			});
 		}
+	}
+
+	@Test
+	void lateFilesAppendAfterExistingFoldersWithoutReplacingFolderRowsOrSelection() throws Exception {
+		Path parent = Files.createDirectory(tempDir.resolve("append-parent"));
+		Path childDir = Files.createDirectory(parent.resolve("child"));
+		Files.write(parent.resolve("alpha.bin"), new byte[30]);
+		Files.write(parent.resolve("beta.bin"), new byte[10]);
+
+		onFxThread(() -> {
+			try (Fixture f = new Fixture(tempDir)) {
+				DirectoryNode folder = f.root.addChild("append-parent", parent);
+				DirectoryNode child = folder.addChild("child", childDir);
+				child.addFile(100);
+				folder.addFile(40);
+
+				f.view.navigateTo(folder);
+				assertTrue(f.view.contentsPane().fileLoader().isLoading());
+				assertEquals(1, f.table.getItems().size());
+				f.table.getSelectionModel().select(0);
+				f.table.getFocusModel().focus(0);
+
+				AtomicBoolean sawRemoval = new AtomicBoolean();
+				List<Integer> addedSizes = new ArrayList<>();
+				ListChangeListener<Entry> listener = change -> {
+					while (change.next()) {
+						if (change.wasRemoved())
+							sawRemoval.set(true);
+						if (change.wasAdded())
+							addedSizes.add(change.getAddedSize());
+					}
+				};
+				f.table.getItems().addListener(listener);
+				try {
+					FxTestSupport.awaitFiles(f.view);
+				} finally {
+					f.table.getItems().removeListener(listener);
+				}
+
+				assertFalse(sawRemoval.get(), "Late file rows must tail-append without removing rendered folder rows");
+				assertEquals(List.of(2), addedSizes);
+				assertEquals(List.of("child", "alpha.bin", "beta.bin"),
+						f.table.getItems().stream().map(Entry::name).toList());
+				assertEquals(1, f.table.getSelectionModel().getSelectedItems().size());
+				assertSame(child, f.table.getSelectionModel().getSelectedItem().dirNode());
+				assertEquals(0, f.table.getFocusModel().getFocusedIndex());
+			}
+			return null;
+		});
 	}
 
 	@Test

@@ -64,7 +64,17 @@ if ($GraalHome) {
 }
 if (-not $graalPath -and (Test-Path 'C:\Java\JDKs')) {
     $graal = Get-ChildItem 'C:\Java\JDKs' -Directory -Filter 'graalvm-jdk-25*' -ErrorAction SilentlyContinue |
-             Sort-Object Name -Descending |
+             Sort-Object {
+                 if ($_.Name -match '^graalvm-jdk-([0-9]+(?:\.[0-9]+)*)(?:\+([0-9]+(?:\.[0-9]+)*))?') {
+                     $parts = @($Matches[1].Split('.') | ForEach-Object { [int]$_ })
+                     while ($parts.Count -lt 4) { $parts += 0 }
+                     $builds = @(if ($Matches[2]) { $Matches[2].Split('.') | ForEach-Object { [int]$_ } } else { 0, 0 })
+                     while ($builds.Count -lt 2) { $builds += 0 }
+                     '{0:D4}.{1:D4}.{2:D4}.{3:D4}+{4:D4}.{5:D4}' -f $parts[0], $parts[1], $parts[2], $parts[3], $builds[0], $builds[1]
+                 } else {
+                     $_.Name
+                 }
+             } -Descending |
              Select-Object -First 1
     if ($graal) {
         $graalPath = $graal.FullName
@@ -81,6 +91,18 @@ if (-not $graalPath) {
     exit 1
 }
 Write-Host "Found GraalVM at $graalPath"
+
+$releaseFile = Join-Path $graalPath 'release'
+if (Test-Path $releaseFile) {
+    $releaseText = Get-Content -Raw $releaseFile -ErrorAction SilentlyContinue
+    if ($releaseText -match 'JAVA_VERSION="([0-9]+(?:\.[0-9]+)*)[^"]*"') {
+        $verParts = @($Matches[1].Split('.') | ForEach-Object { [int]$_ })
+        while ($verParts.Count -lt 3) { $verParts += 0 }
+        if ([version]::new($verParts[0], $verParts[1], $verParts[2]) -lt [version]::new(25, 0, 5)) {
+            Write-Warning "GraalVM $($Matches[1]) is older than 25.0.5 and lacks the MemorySegment optimization used by JavaFX Marlin (Canvas animations will be slower). Upgrade to Oracle GraalVM 25.0.5.1 or newer."
+        }
+    }
+}
 
 Write-Host "Loading Visual Studio x64 build environment ($vcvars)..."
 $lines = & cmd /d /c "`"$vcvars`" >nul && set"

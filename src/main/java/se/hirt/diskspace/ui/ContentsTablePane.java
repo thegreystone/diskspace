@@ -464,7 +464,13 @@ final class ContentsTablePane {
 				Object key = rowKey(hoveredEntry);
 				hoveredEntry = entries.stream().filter(e -> rowKey(e).equals(key)).findFirst().orElse(null);
 			}
-			replaceTableItems(entries);
+			if (!tableItems.isEmpty() && tableItems.size() < entries.size()
+					&& sameOrder(tableItems, entries.subList(0, tableItems.size()))) {
+				tableItems.addAll(entries.subList(tableItems.size(), entries.size()));
+				table.refresh();
+			} else {
+				replaceTableItems(entries);
+			}
 		} else {
 			// Same items in same positions; force a cell repaint so live size and state
 			// changes (e.g. SCANNING → DONE between live ticks) become visible. The

@@ -31,6 +31,7 @@ package se.hirt.diskspace.ui;
 import javafx.animation.PauseTransition;
 import javafx.scene.canvas.Canvas;
 import javafx.scene.image.PixelFormat;
+import javafx.scene.paint.Color;
 import javafx.util.Duration;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -55,6 +56,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -398,6 +400,115 @@ class DeletionLayoutTest {
 			return null;
 		});
 		assertTrue(done.await(5, TimeUnit.SECONDS), "JavaFX animation pulses did not run");
+	}
+
+	@Test
+	void sunburstRetargetsMidDrillWithoutTeleportingFoldersWhenFileSectorsArrive() throws Exception {
+		// Include a larger sibling under root (60% = 216°, from -90° to 126°) so sub starts at 126° in oldL
+		// and animates toward 90° in drillPending, then retargets toward 360° once bigFile (75%) arrives.
+		DirectoryNode sibling = root.addChild("sibling", root.path().resolve("sibling"));
+		sibling.addFile(1500);
+		sibling.markDone();
+		DirectoryNode folder = root.addChild("folder", root.path().resolve("folder"));
+		DirectoryNode sub = folder.addChild("sub", folder.path().resolve("sub"));
+		sub.addFile(250);
+		sub.markDone();
+		folder.addFile(750);
+		folder.markDone();
+		root.markDone();
+
+		DirectoryNode bigFile = new DirectoryNode(folder, "big.bin", folder.path().resolve("big.bin"));
+		bigFile.addSyntheticBytes(750);
+		bigFile.markFileSector();
+		bigFile.markDone();
+
+		Color subColor = Color.rgb(220, 80, 40);
+		Color fileColor = Color.rgb(60, 170, 210);
+		VisualizationHost coloredHost = new VisualizationHost() {
+			@Override
+			public void requestRedraw(String trigger) {
+			}
+
+			@Override
+			public NodeColorResolver colors() {
+				return node -> {
+					if (node == sub)
+						return subColor;
+					if (node == bigFile)
+						return fileColor;
+					return ColorScheme.DARK.surface();
+				};
+			}
+
+			@Override
+			public ColorScheme scheme() {
+				return ColorScheme.DARK;
+			}
+		};
+
+		RenderContext rootCtx = context(false);
+		RenderContext drillPending = leafContext(folder, List.of(), true);
+		RenderContext drillLoaded = leafContext(folder, List.of(bigFile), false);
+		AtomicLong clock = new AtomicLong(1_000_000_000L);
+
+		var chart = onFxThread(() -> {
+			var sb = new SunburstVisualization(clock::get);
+			sb.attach(coloredHost);
+			var oldL = sb.computeLayout(root, 540, 540, rootCtx);
+			var newL = sb.computeLayout(folder, 540, 540, drillPending);
+			assertEquals(126.0, oldL.get(sub).startDeg(), 0.001);
+			assertEquals(90.0, newL.get(sub).startDeg(), 0.001);
+			assertEquals(360.0, sb.computeLayout(folder, 540, 540, drillLoaded).get(sub).startDeg(), 0.001);
+			sb.beginAnimation(root, folder, oldL, newL);
+			return sb;
+		});
+		try {
+			int subRgb = (220 << 16) | (80 << 8) | 40;
+			int fileRgb = (60 << 16) | (170 << 8) | 210;
+			onFxThread(() -> {
+				// Advance deterministic clock by 80 ms into the drill tween.
+				clock.addAndGet(80_000_000L);
+				assertTrue(chart.isAnimating());
+				int[] beforeRetarget = chartPixels(chart, drillPending);
+				long beforeSubCount = Arrays.stream(beforeRetarget).filter(p -> (p & 0xffffff) == subRgb).count();
+				long beforeFileCount = Arrays.stream(beforeRetarget).filter(p -> (p & 0xffffff) == fileRgb).count();
+				assertTrue(beforeSubCount > 200, "sub sector must be visible mid-drill: " + beforeSubCount);
+				assertEquals(0, beforeFileCount);
+
+				// Retarget at the exact same clock timestamp (dt = 0): frame must be pixel-identical (C^0 continuous,
+				// zero teleport of sub and zero sudden pop-in of bigFile).
+				chart.refreshAnimationTarget(540, 540, drillLoaded);
+				int[] atRetarget = chartPixels(chart, drillLoaded);
+				assertArrayEquals(beforeRetarget, atRetarget,
+						"retarget at dt=0 must preserve exact on-screen sector positions");
+
+				// Advance 100 ms into the retargeted glide (still animating): bigFile must now grow visibly
+				// while sub glides toward 360°..450°.
+				clock.addAndGet(100_000_000L);
+				assertTrue(chart.isAnimating());
+				int[] midRetarget = chartPixels(chart, drillLoaded);
+				long midFileCount = Arrays.stream(midRetarget).filter(p -> (p & 0xffffff) == fileRgb).count();
+				assertTrue(midFileCount > 500, "bigFile must grow smoothly during retargeted animation: " + midFileCount);
+				assertFalse(Arrays.equals(beforeRetarget, midRetarget));
+
+				// Advance past the remaining duration so the AnimationTimer finishes naturally on the next FX pulse.
+				clock.addAndGet(400_000_000L);
+				return null;
+			});
+			waitPastAnimationDuration();
+			onFxThread(() -> {
+				assertFalse(chart.isAnimating());
+				chartPixels(chart, drillLoaded);
+				// Ring 1 = folder (360°), ring 2 = bigFile (270°) + sub (90°).
+				assertEquals(3, chart.lastRenderSiteCount());
+				return null;
+			});
+		} finally {
+			onFxThread(() -> {
+				chart.shutdown();
+				return null;
+			});
+		}
 	}
 
 	@Test

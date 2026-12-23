@@ -43,6 +43,7 @@ import se.hirt.diskspace.scan.Scanner;
 import se.hirt.diskspace.ui.SizeFormat;
 
 import java.util.*;
+import java.util.function.LongSupplier;
 
 /**
  * Sunburst visualization. Renders the directory tree as a polar chart — concentric rings, one per depth level, each
@@ -72,6 +73,14 @@ public final class SunburstVisualization implements Visualization {
 
 	private static final int ANIM_DURATION_MS = 350;
 	private static final long ANIM_DURATION_NANOS = ANIM_DURATION_MS * 1_000_000L;
+	/** Minimum remaining glide duration when async file sectors arrive late into an in-flight drill tween. */
+	private static final long MIN_RETARGET_NANOS = 140_000_000L;
+	/** Minimum outer-ring arc length (in pixels) for animated slivers; below this the 0.8 px border stroke covers them. */
+	private static final double MIN_ANIM_ARC_PX = 0.75;
+	private static final Comparator<AnimTrack> FRAME_ORDER = (a, b) -> {
+		int c = Double.compare(b.curDepth, a.curDepth);
+		return c != 0 ? c : Double.compare(a.curSweep, b.curSweep);
+	};
 
 	// ---- host + colours -------------------------------------------------
 
@@ -82,20 +91,25 @@ public final class SunburstVisualization implements Visualization {
 	private final List<SectorRect> sectors = new ArrayList<>();
 	/** Cached canvas centre + ring widths from the last render, used by {@link #hitTest}. */
 	private double lastCx, lastCy, lastNormalW, lastThinW;
+	private final LongSupplier nanoClock;
 
 	// ---- animation state ------------------------------------------------
 
 	private boolean animating;
+	private boolean animFrameRendered;
 	private long animStartNanos;
+	private long animDurationNanos = ANIM_DURATION_NANOS;
 	private DirectoryNode animOldViewRoot;
 	private DirectoryNode animNewViewRoot;
-	private Map<DirectoryNode, Layout> animOld;
-	private Map<DirectoryNode, Layout> animNew;
+	private Map<DirectoryNode, Layout> animOld = Map.of();
+	private Map<DirectoryNode, Layout> animNew = Map.of();
+	private List<AnimTrack> animTracks = List.of();
+	private final List<AnimTrack> activeFrameTracks = new ArrayList<>();
 	private final AnimationTimer animTimer = new AnimationTimer() {
 		@Override
 		public void handle(long now) {
-			if (now - animStartNanos >= ANIM_DURATION_NANOS) {
-				animating = false;
+			if (nanoClock.getAsLong() - animStartNanos >= animDurationNanos) {
+				clearAnimationState();
 				stop();
 				if (host != null)
 					host.requestRedraw("anim-end");
@@ -105,6 +119,14 @@ public final class SunburstVisualization implements Visualization {
 				host.requestRedraw("anim-tick");
 		}
 	};
+
+	public SunburstVisualization() {
+		this(System::nanoTime);
+	}
+
+	public SunburstVisualization(LongSupplier nanoClock) {
+		this.nanoClock = Objects.requireNonNull(nanoClock, "nanoClock");
+	}
 
 	@Override
 	public void attach(VisualizationHost host) {
@@ -118,8 +140,26 @@ public final class SunburstVisualization implements Visualization {
 
 	@Override
 	public void refreshAnimationTarget(double width, double height, RenderContext ctx) {
-		if (animating && animNewViewRoot == ctx.viewRoot())
-			animNew = computeLayout(animNewViewRoot, width, height, ctx);
+		if (!animating || animNewViewRoot != ctx.viewRoot())
+			return;
+		Map<DirectoryNode, Layout> updatedNew = computeLayout(animNewViewRoot, width, height, ctx);
+		if (updatedNew.equals(animNew))
+			return;
+		animNew = updatedNew;
+		if (!animFrameRendered) {
+			animTracks = buildInitialTracks(animOldViewRoot, animNewViewRoot, animOld, animNew);
+			return;
+		}
+		retargetActiveTracks(updatedNew, nanoClock.getAsLong());
+	}
+
+	/** Refresh cached track colours when theme, colouring mode, or staging changes mid-tween. */
+	public void refreshAnimationColors() {
+		if (!animating || host == null)
+			return;
+		NodeColorResolver colors = host.colors();
+		for (AnimTrack tr : animTracks)
+			tr.color = colors.colorFor(tr.node);
 	}
 
 	/**
@@ -136,7 +176,14 @@ public final class SunburstVisualization implements Visualization {
 	@Override
 	public void shutdown() {
 		animTimer.stop();
-		animating = false;
+		clearAnimationState();
+		sectors.clear();
+	}
+
+	@Override
+	public void layoutWillChange() {
+		cancelAnimation();
+		sectors.clear();
 	}
 
 	@Override
@@ -162,17 +209,29 @@ public final class SunburstVisualization implements Visualization {
 		animNewViewRoot = newViewRoot;
 		animOld = oldL;
 		animNew = newL;
-		animStartNanos = System.nanoTime();
+		animTracks = buildInitialTracks(oldViewRoot, newViewRoot, oldL, newL);
+		animFrameRendered = false;
+		animDurationNanos = ANIM_DURATION_NANOS;
+		animStartNanos = nanoClock.getAsLong();
 		animating = true;
 		animTimer.start();
 	}
 
-	/** Cancel any in-flight animation. */
+	/** Cancel any in-flight animation and release references into the scan tree. */
 	public void cancelAnimation() {
-		if (animating) {
-			animating = false;
-			animTimer.stop();
-		}
+		animTimer.stop();
+		clearAnimationState();
+	}
+
+	private void clearAnimationState() {
+		animating = false;
+		animFrameRendered = false;
+		animOldViewRoot = null;
+		animNewViewRoot = null;
+		animOld = Map.of();
+		animNew = Map.of();
+		animTracks = List.of();
+		activeFrameTracks.clear();
 	}
 
 	@Override
@@ -374,6 +433,8 @@ public final class SunburstVisualization implements Visualization {
 		entries.sort((a, b) -> Double.compare(b.getValue().depth(), a.getValue().depth()));
 		List<Layout> accents = new ArrayList<>();
 
+		g.setStroke(host.scheme().background());
+		g.setLineWidth(0.8);
 		for (Map.Entry<DirectoryNode, Layout> entry : entries) {
 			DirectoryNode node = entry.getKey();
 			Layout l = entry.getValue();
@@ -463,72 +524,148 @@ public final class SunburstVisualization implements Visualization {
 		return l.sweepDeg() < MIN_VISIBLE_SWEEP_DEG || Math.toRadians(l.sweepDeg()) * outerRadius < 1;
 	}
 
+	private List<AnimTrack> buildInitialTracks(
+			DirectoryNode oldViewRoot, DirectoryNode newViewRoot,
+			Map<DirectoryNode, Layout> oldL, Map<DirectoryNode, Layout> newL) {
+		NodeColorResolver colors = host.colors();
+		List<AnimTrack> tracks = new ArrayList<>(oldL.size() + newL.size());
+		for (Map.Entry<DirectoryNode, Layout> entry : oldL.entrySet()) {
+			DirectoryNode n = entry.getKey();
+			Layout o = entry.getValue();
+			Layout w = newL.get(n);
+			Color color = colors.colorFor(n);
+			if (w != null) {
+				tracks.add(new AnimTrack(n, o.depth(), o.startDeg(), o.sweepDeg(), 1.0,
+						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
+			} else if (n == oldViewRoot) {
+				// Outgoing inner ring (drill-in): stay in place, fade out as the new viewRoot grows over it.
+				tracks.add(new AnimTrack(n, o.depth(), o.startDeg(), o.sweepDeg(), 1.0,
+						o.depth(), o.startDeg(), o.sweepDeg(), 0.0, color));
+			} else {
+				// Sibling/cousin not in new view: shrink in place.
+				tracks.add(new AnimTrack(n, o.depth(), o.startDeg(), o.sweepDeg(), 1.0,
+						o.depth(), o.startDeg() + o.sweepDeg() / 2.0, 0.0, 1.0, color));
+			}
+		}
+		for (Map.Entry<DirectoryNode, Layout> entry : newL.entrySet()) {
+			DirectoryNode n = entry.getKey();
+			if (oldL.containsKey(n))
+				continue;
+			Layout w = entry.getValue();
+			Color color = colors.colorFor(n);
+			if (n == newViewRoot) {
+				// Incoming inner ring (drill-out): fade in at destination.
+				tracks.add(new AnimTrack(n, w.depth(), w.startDeg(), w.sweepDeg(), 0.0,
+						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
+			} else {
+				// Newly visible deep node: grow from a point.
+				tracks.add(new AnimTrack(n, w.depth(), w.startDeg() + w.sweepDeg() / 2.0, 0.0, 1.0,
+						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
+			}
+		}
+		return tracks;
+	}
+
+	/**
+	 * Smoothly retargets an already-visible animation when async file sectors arrive mid-flight.
+	 * Captures every active track's exact interpolated position at {@code now} as the new starting state
+	 * so sectors never teleport across the ring or pop in/out discontinuously.
+	 */
+	private void retargetActiveTracks(Map<DirectoryNode, Layout> updatedNew, long now) {
+		long elapsed = Math.max(0L, now - animStartNanos);
+		double t = Math.min(1.0, elapsed / (double) animDurationNanos);
+		double e = easeOutCubic(t);
+
+		NodeColorResolver colors = host.colors();
+		Set<DirectoryNode> seen = Collections.newSetFromMap(new IdentityHashMap<>(animTracks.size() + updatedNew.size()));
+		List<AnimTrack> retargeted = new ArrayList<>(animTracks.size() + updatedNew.size());
+
+		for (AnimTrack tr : animTracks) {
+			double curDepth = lerp(tr.fromDepth, tr.toDepth, e);
+			double curStart = lerp(tr.fromStart, tr.toStart, e);
+			double curSweep = lerp(tr.fromSweep, tr.toSweep, e);
+			double curAlpha = lerp(tr.fromAlpha, tr.toAlpha, e);
+			seen.add(tr.node);
+
+			Layout w = updatedNew.get(tr.node);
+			Color refreshedColor = colors.colorFor(tr.node);
+			if (w != null) {
+				retargeted.add(new AnimTrack(tr.node, curDepth, curStart, curSweep, curAlpha,
+						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, refreshedColor));
+			} else if (curSweep >= 0.05 && curAlpha > 0.001) {
+				if (tr.toAlpha == 0.0) {
+					retargeted.add(new AnimTrack(tr.node, curDepth, curStart, curSweep, curAlpha,
+							tr.toDepth, tr.toStart, tr.toSweep, 0.0, refreshedColor));
+				} else {
+					retargeted.add(new AnimTrack(tr.node, curDepth, curStart, curSweep, curAlpha,
+							curDepth, curStart + curSweep / 2.0, 0.0, curAlpha, refreshedColor));
+				}
+			}
+		}
+
+		for (Map.Entry<DirectoryNode, Layout> entry : updatedNew.entrySet()) {
+			DirectoryNode n = entry.getKey();
+			if (seen.contains(n))
+				continue;
+			Layout w = entry.getValue();
+			Color color = colors.colorFor(n);
+			if (n == animNewViewRoot) {
+				retargeted.add(new AnimTrack(n, w.depth(), w.startDeg(), w.sweepDeg(), 0.0,
+						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
+			} else {
+				retargeted.add(new AnimTrack(n, w.depth(), w.startDeg() + w.sweepDeg() / 2.0, 0.0, 1.0,
+						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
+			}
+		}
+
+		long remaining = Math.max(0L, animDurationNanos - elapsed);
+		animStartNanos = now;
+		animDurationNanos = Math.max(remaining, MIN_RETARGET_NANOS);
+		animTracks = retargeted;
+	}
+
 	private void drawAnimatedFrame(
 			GraphicsContext g, double cx, double cy, double normalW, double thinW,
 			RenderContext ctx) {
-		long elapsed = System.nanoTime() - animStartNanos;
-		double t = Math.min(1.0, elapsed / (double) ANIM_DURATION_NANOS);
+		animFrameRendered = true;
+		long elapsed = Math.max(0L, nanoClock.getAsLong() - animStartNanos);
+		double t = Math.min(1.0, elapsed / (double) animDurationNanos);
 		double e = easeOutCubic(t);
 
-		Set<DirectoryNode> all = new HashSet<>(animOld.keySet());
-		all.addAll(animNew.keySet());
-
-		NodeColorResolver colors = host.colors();
-		List<FrameEntry> frame = new ArrayList<>(all.size());
-		for (DirectoryNode n : all) {
-			Layout o = animOld.get(n);
-			Layout w = animNew.get(n);
-			Layout from, to;
-			double alphaScale = 1.0;
-			Color color = colors.colorFor(n);
-			if (o != null && w != null) {
-				from = o;
-				to = w;
-			} else if (o != null) {
-				if (n == animOldViewRoot) {
-					// Outgoing inner ring (drill-in): stay in place, fade out as the new viewRoot grows over it.
-					from = o;
-					to = o;
-					alphaScale = 1 - e;
-				} else {
-					// Sibling/cousin not in new view: shrink in place.
-					from = o;
-					to = new Layout(o.depth(), o.startDeg() + o.sweepDeg() / 2, 0, color);
-				}
-			} else {
-				if (n == animNewViewRoot) {
-					// Incoming inner ring (drill-out): fade in at destination.
-					from = w;
-					to = w;
-					alphaScale = e;
-				} else {
-					// Newly visible deep node: grow from a point.
-					from = new Layout(w.depth(), w.startDeg() + w.sweepDeg() / 2, 0, color);
-					to = w;
-				}
-			}
-			double depth = lerp(from.depth(), to.depth(), e);
-			double start = lerp(from.startDeg(), to.startDeg(), e);
-			double sweep = lerp(from.sweepDeg(), to.sweepDeg(), e);
+		activeFrameTracks.clear();
+		for (AnimTrack tr : animTracks) {
+			double sweep = lerp(tr.fromSweep, tr.toSweep, e);
 			if (sweep < 0.05)
 				continue;
-			frame.add(new FrameEntry(n, depth, start, sweep, alphaScale, color));
+			double depth = lerp(tr.fromDepth, tr.toDepth, e);
+			double r1 = Math.max(1, ringInnerR(depth, normalW, thinW));
+			double r2 = Math.max(r1 + 1, ringInnerR(depth + 1, normalW, thinW));
+			if (Math.toRadians(sweep) * r2 < MIN_ANIM_ARC_PX)
+				continue;
+			double alpha = (tr.node.isDone() ? 1.0 : 0.45) * lerp(tr.fromAlpha, tr.toAlpha, e);
+			if (alpha <= 0.001)
+				continue;
+			tr.curDepth = depth;
+			tr.curStart = lerp(tr.fromStart, tr.toStart, e);
+			tr.curSweep = sweep;
+			tr.curR1 = r1;
+			tr.curR2 = r2;
+			tr.curEffectiveAlpha = alpha;
+			activeFrameTracks.add(tr);
 		}
 
 		// Render outer rings first so inner rings overdraw on radial overlap regions. For ties on depth (e.g.,
 		// growing clicked sector overlapping shrinking siblings in the same ring), draw smaller sweeps first so
 		// the larger sweep overdraws.
-		frame.sort(Comparator.comparingDouble(FrameEntry::depth).reversed().thenComparingDouble(FrameEntry::sweep));
+		activeFrameTracks.sort(FRAME_ORDER);
 
-		for (FrameEntry fe : frame) {
-			double r1 = Math.max(1, ringInnerR(fe.depth, normalW, thinW));
-			double r2 = Math.max(r1 + 1, ringInnerR(fe.depth + 1, normalW, thinW));
-			Color base = fe.color;
-			double alpha = (fe.node.isDone() ? 1.0 : 0.45) * fe.alphaScale;
-			if (alpha <= 0.001)
-				continue;
-			Color fill = (alpha >= 1.0) ? base : new Color(base.getRed(), base.getGreen(), base.getBlue(), alpha);
-			drawAnnularSector(g, cx, cy, r1, r2, fe.start, fe.sweep, fill);
+		g.setStroke(host.scheme().background());
+		g.setLineWidth(0.8);
+		for (AnimTrack tr : activeFrameTracks) {
+			Color base = tr.color;
+			Color fill = (tr.curEffectiveAlpha >= 1.0) ? base
+					: new Color(base.getRed(), base.getGreen(), base.getBlue(), tr.curEffectiveAlpha);
+			drawAnnularSector(g, cx, cy, tr.curR1, tr.curR2, tr.curStart, tr.curSweep, fill);
 		}
 	}
 
@@ -538,8 +675,6 @@ public final class SunburstVisualization implements Visualization {
 		g.setFill(fill);
 		annularPath(g, cx, cy, r1, r2, startDeg, sweepDeg);
 		g.fill();
-		g.setStroke(host.scheme().background());
-		g.setLineWidth(0.8);
 		g.stroke();
 	}
 
@@ -708,9 +843,41 @@ public final class SunburstVisualization implements Visualization {
 	public record Layout(double depth, double startDeg, double sweepDeg, Color color) {
 	}
 
-	/** Frame-time sector after lerping {@link Layout}s for the animation. */
-	private record FrameEntry(DirectoryNode node, double depth, double start, double sweep, double alphaScale,
-	                          Color color) {
+	/** Pre-computed interpolation track for one sector across an animation, holding reusable per-frame scratch state. */
+	private static final class AnimTrack {
+		final DirectoryNode node;
+		final double fromDepth;
+		final double fromStart;
+		final double fromSweep;
+		final double fromAlpha;
+		final double toDepth;
+		final double toStart;
+		final double toSweep;
+		final double toAlpha;
+		Color color;
+
+		double curDepth;
+		double curStart;
+		double curSweep;
+		double curR1;
+		double curR2;
+		double curEffectiveAlpha;
+
+		AnimTrack(DirectoryNode node,
+				double fromDepth, double fromStart, double fromSweep, double fromAlpha,
+				double toDepth, double toStart, double toSweep, double toAlpha,
+				Color color) {
+			this.node = node;
+			this.fromDepth = fromDepth;
+			this.fromStart = fromStart;
+			this.fromSweep = fromSweep;
+			this.fromAlpha = fromAlpha;
+			this.toDepth = toDepth;
+			this.toStart = toStart;
+			this.toSweep = toSweep;
+			this.toAlpha = toAlpha;
+			this.color = color;
+		}
 	}
 
 	/**

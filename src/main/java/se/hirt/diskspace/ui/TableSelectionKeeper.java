@@ -86,6 +86,11 @@ final class TableSelectionKeeper {
 
 		items.setAll(replacement);
 
+		if (selected.isEmpty() && focused == null && anchorPos == null) {
+			table.getFocusModel().focus(-1);
+			return;
+		}
+
 		Map<Object, Integer> indexByKey = new HashMap<>(replacement.size() * 2);
 		for (int i = 0; i < replacement.size(); i++)
 			indexByKey.putIfAbsent(key.apply(replacement.get(i)), i);
