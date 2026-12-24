@@ -376,6 +376,9 @@ public final class App extends Application {
 		// Same dance for the theme: seed Theme.current() from the persisted preference before any view is constructed
 		// so the very first paint uses the user's chosen scheme rather than DARK-by-default.
 		Theme.set(se.hirt.diskspace.settings.Settings.get().defaultColorScheme());
+		// Linux GUI sessions (especially GNOME Shell on Ubuntu Wayland/XWayland) match WM_CLASS against XDG .desktop
+		// files rather than _NET_WM_ICON; register user-local icons + .desktop entry before GTK maps the Stage.
+		se.hirt.diskspace.platform.LinuxDesktopIntegration.ensureInstalled();
 		// Native executables own the process main thread. Cocoa requires Glass on that thread.
 		if (isMacNativeImage()) {
 			Platform.startup(() -> new App().start(new Stage()));
