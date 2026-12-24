@@ -608,6 +608,8 @@ public final class DiskView {
 			updateStagingVisibility();
 			contentsPane.refreshCells();
 			sunburst.refreshAnimationColors();
+			heatmap.refreshAnimationColors();
+			voronoi.refreshAnimationColors();
 			redrawWith("staging");
 		});
 
@@ -628,6 +630,8 @@ public final class DiskView {
 				lastTickNanos = now;
 				nodeColors.stabilizeFinalizedTopLevels();
 				sunburst.refreshAnimationColors();
+				heatmap.refreshAnimationColors();
+				voronoi.refreshAnimationColors();
 				refreshTable();
 				stagingTray.refreshLive();
 				if (!currentVisualization.isAnimating())
@@ -1159,7 +1163,10 @@ public final class DiskView {
 		rankCache.clear();
 		stableRankCache.clear();
 		nodeColors.onTreeMutated();
-		voronoi.layoutWillChange();
+		if (currentVisualization == voronoi)
+			voronoi.prepareLayoutTransition();
+		else
+			voronoi.layoutWillChange();
 		if (currentVisualization == heatmap)
 			heatmap.layoutWillChange();
 
@@ -1182,7 +1189,7 @@ public final class DiskView {
 		RenderContext afterCtx = buildRenderContext(activeScanState);
 		Map<DirectoryNode, SunburstVisualization.Layout> afterLayout = sunburst.computeLayout(viewRoot, canvasW,
 				canvasH, afterCtx);
-		sunburst.beginAnimation(previousViewRoot, viewRoot, beforeLayout, afterLayout);
+		sunburst.beginAnimation(previousViewRoot, viewRoot, beforeLayout, afterLayout, beforeCtx, afterCtx);
 	}
 
 	private static boolean isAncestorOrSame(DirectoryNode candidate, DirectoryNode target) {
@@ -1204,7 +1211,11 @@ public final class DiskView {
 					return;
 				if (!updated.equals(displayVolume)) {
 					displayVolume = updated;
-					voronoi.layoutWillChange();
+					if (voronoi.isAnimating())
+						voronoi.refreshAnimationTarget(canvas.getWidth(), canvas.getHeight(),
+								buildRenderContext(activeScanState));
+					else
+						voronoi.layoutWillChange();
 				}
 				onReady.run();
 			});
@@ -1245,6 +1256,7 @@ public final class DiskView {
 		stableRankCache.clear();
 		contentsPane.resetForRescan();
 		sunburst.cancelAnimation();
+		heatmap.cancelAnimation();
 		rebuildBreadcrumb();
 		redrawWith("rescan");
 		// Supersede any outstanding post-delete query. Hidden and the chart must start the new
@@ -1439,6 +1451,7 @@ public final class DiskView {
 					// largest top-level family gets its hashed index first.
 					nodeColors.onScanComplete();
 					sunburst.refreshAnimationColors();
+					heatmap.refreshAnimationColors();
 					voronoi.layoutWillChange();
 					refreshTable();
 					redrawWith("scan-complete");
@@ -1468,6 +1481,7 @@ public final class DiskView {
 					telemetry.commitScan(partialRoot, p.files(), p.bytes(), runState.permDeniedCount, "stopped");
 					nodeColors.onScanComplete();
 					sunburst.refreshAnimationColors();
+					heatmap.refreshAnimationColors();
 					voronoi.layoutWillChange();
 					refreshTable();
 					redrawWith("scan-stopped");
@@ -1498,6 +1512,7 @@ public final class DiskView {
 					strategyBadge.setVisible(true);
 					nodeColors.onScanComplete();
 					sunburst.refreshAnimationColors();
+					heatmap.refreshAnimationColors();
 					voronoi.layoutWillChange();
 					runState.progress = new ProgressSnapshot(p.files(), p.bytes(), "Scan failed: " + t.getMessage());
 					refreshTable();
@@ -1727,7 +1742,7 @@ public final class DiskView {
 
 		RenderContext after = buildRenderContext(activeScanState);
 		Map<DirectoryNode, SunburstVisualization.Layout> newL = sunburst.computeLayout(viewRoot, w, h, after);
-		sunburst.beginAnimation(previousViewRoot, viewRoot, oldL, newL);
+		sunburst.beginAnimation(previousViewRoot, viewRoot, oldL, newL, before, after);
 		// Make sure the root has focus so keyboard shortcuts work after a drill.
 		root.requestFocus();
 	}
@@ -1764,6 +1779,7 @@ public final class DiskView {
 		// Cancel any in-flight animation on the outgoing visualisation; the new one draws statically (or kicks
 		// off its own animation if it wants to).
 		sunburst.cancelAnimation();
+		heatmap.cancelAnimation();
 		if (currentVisualization == voronoi && voronoi.isAnimating())
 			voronoi.layoutWillChange();
 		currentVisualization = switch (currentMode) {
@@ -1798,7 +1814,12 @@ public final class DiskView {
 				hoveringFreeSpace = false;
 			RenderContext after = buildRenderContext(activeScanState);
 			Map<DirectoryNode, SunburstVisualization.Layout> newL = sunburst.computeLayout(viewRoot, w, h, after);
-			sunburst.beginAnimation(viewRoot, viewRoot, oldL, newL);
+			sunburst.beginAnimation(viewRoot, viewRoot, oldL, newL, before, after);
+		} else if (currentVisualization == voronoi) {
+			voronoi.prepareLayoutTransition();
+			hideFreeSpace = !hideFreeSpace;
+			if (hideFreeSpace)
+				hoveringFreeSpace = false;
 		} else {
 			currentVisualization.layoutWillChange();
 			hideFreeSpace = !hideFreeSpace;
@@ -1829,6 +1850,8 @@ public final class DiskView {
 		}
 		nodeColors = fresh;
 		sunburst.refreshAnimationColors();
+		heatmap.refreshAnimationColors();
+		voronoi.refreshAnimationColors();
 		// Breadcrumb labels capture scheme colours at construction — rebuild so existing crumbs pick up the new
 		// scheme. New hovers would refresh themselves via crumbStyle, but the at-rest visuals would otherwise stay
 		// stuck on the old palette.
@@ -1871,6 +1894,8 @@ public final class DiskView {
 		}
 		nodeColors = fresh;
 		sunburst.refreshAnimationColors();
+		heatmap.refreshAnimationColors();
+		voronoi.refreshAnimationColors();
 		// Table swatches are repainted from the cell factory on the next refresh; the canvas needs an explicit redraw.
 		contentsPane.refreshCells();
 		redrawWith("coloring-change");

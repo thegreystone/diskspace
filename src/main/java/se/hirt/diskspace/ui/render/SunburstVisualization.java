@@ -42,6 +42,7 @@ import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.scan.Scanner;
 import se.hirt.diskspace.ui.SizeFormat;
 
+import java.nio.file.Path;
 import java.util.*;
 import java.util.function.LongSupplier;
 
@@ -77,10 +78,25 @@ public final class SunburstVisualization implements Visualization {
 	private static final long MIN_RETARGET_NANOS = 140_000_000L;
 	/** Minimum outer-ring arc length (in pixels) for animated slivers; below this the 0.8 px border stroke covers them. */
 	private static final double MIN_ANIM_ARC_PX = 0.75;
+	private static final Font HUB_TITLE_FONT = Font.font("Segoe UI", FontWeight.SEMI_BOLD, 14);
+	private static final Font HUB_SUBTITLE_FONT = Font.font("Segoe UI", 11);
+	private static final Font HUB_PATH_FONT = Font.font("Segoe UI", 10);
+	private static final Font CENTER_FONT = Font.font("Segoe UI", 13);
+	private static final DirectoryNode SYNTHETIC_FREE_NODE = createSentinel("Free");
+	private static final DirectoryNode SYNTHETIC_UNACCOUNTED_NODE = createSentinel("Other");
 	private static final Comparator<AnimTrack> FRAME_ORDER = (a, b) -> {
 		int c = Double.compare(b.curDepth, a.curDepth);
-		return c != 0 ? c : Double.compare(a.curSweep, b.curSweep);
+		if (c != 0)
+			return c;
+		int alphaOrder = Double.compare(a.toAlpha, b.toAlpha);
+		return alphaOrder != 0 ? alphaOrder : Double.compare(a.curSweep, b.curSweep);
 	};
+
+	private static DirectoryNode createSentinel(String name) {
+		DirectoryNode n = new DirectoryNode(null, name, null);
+		n.markDone();
+		return n;
+	}
 
 	// ---- host + colours -------------------------------------------------
 
@@ -99,9 +115,10 @@ public final class SunburstVisualization implements Visualization {
 	private boolean animFrameRendered;
 	private long animStartNanos;
 	private long animDurationNanos = ANIM_DURATION_NANOS;
+	private DirectoryNode animScanRoot;
 	private DirectoryNode animOldViewRoot;
 	private DirectoryNode animNewViewRoot;
-	private Map<DirectoryNode, Layout> animOld = Map.of();
+	private Map<DirectoryNode, TrackState> animOld = Map.of();
 	private Map<DirectoryNode, Layout> animNew = Map.of();
 	private List<AnimTrack> animTracks = List.of();
 	private final List<AnimTrack> activeFrameTracks = new ArrayList<>();
@@ -142,12 +159,13 @@ public final class SunburstVisualization implements Visualization {
 	public void refreshAnimationTarget(double width, double height, RenderContext ctx) {
 		if (!animating || animNewViewRoot != ctx.viewRoot())
 			return;
-		Map<DirectoryNode, Layout> updatedNew = computeLayout(animNewViewRoot, width, height, ctx);
+		Map<DirectoryNode, Layout> updatedNew = withRootSpecialSectors(
+				computeLayout(animNewViewRoot, width, height, ctx), animNewViewRoot, ctx);
 		if (updatedNew.equals(animNew))
 			return;
 		animNew = updatedNew;
 		if (!animFrameRendered) {
-			animTracks = buildInitialTracks(animOldViewRoot, animNewViewRoot, animOld, animNew);
+			animTracks = buildInitialTracks(animOldViewRoot, animNewViewRoot, animOld, animNew, animScanRoot);
 			return;
 		}
 		retargetActiveTracks(updatedNew, nanoClock.getAsLong());
@@ -158,8 +176,14 @@ public final class SunburstVisualization implements Visualization {
 		if (!animating || host == null)
 			return;
 		NodeColorResolver colors = host.colors();
-		for (AnimTrack tr : animTracks)
-			tr.color = colors.colorFor(tr.node);
+		for (AnimTrack tr : animTracks) {
+			if (tr.node == SYNTHETIC_FREE_NODE)
+				tr.color = host.scheme().capacityTrack();
+			else if (tr.node == SYNTHETIC_UNACCOUNTED_NODE)
+				tr.color = host.scheme().surface().brighter();
+			else
+				tr.color = colors.colorFor(tr.node);
+		}
 	}
 
 	/**
@@ -205,14 +229,41 @@ public final class SunburstVisualization implements Visualization {
 	public void beginAnimation(
 			DirectoryNode oldViewRoot, DirectoryNode newViewRoot, Map<DirectoryNode, Layout> oldL,
 			Map<DirectoryNode, Layout> newL) {
-		animOldViewRoot = oldViewRoot;
+		beginAnimation(oldViewRoot, newViewRoot, oldL, newL, null, null);
+	}
+
+	/**
+	 * Context-aware overload of {@link #beginAnimation} that also animates scan-root Free and Unaccounted arcs across
+	 * drill-in, drill-out, and hide-free-space transitions, and preserves exact on-screen positions when an in-flight
+	 * animation is interrupted by rapid navigation.
+	 */
+	public void beginAnimation(
+			DirectoryNode oldViewRoot, DirectoryNode newViewRoot, Map<DirectoryNode, Layout> oldL,
+			Map<DirectoryNode, Layout> newL, RenderContext beforeCtx, RenderContext afterCtx) {
+		long now = nanoClock.getAsLong();
+		DirectoryNode scanRoot = afterCtx != null ? afterCtx.scanRoot()
+				: (beforeCtx != null ? beforeCtx.scanRoot() : inferScanRoot(oldViewRoot, newViewRoot));
+		DirectoryNode effectiveOldRoot = oldViewRoot;
+		Map<DirectoryNode, TrackState> effectiveOld;
+		if (animating && animFrameRendered && !animTracks.isEmpty()) {
+			effectiveOld = snapshotActiveStates(now);
+		} else if (animating && !animFrameRendered && !animOld.isEmpty()) {
+			effectiveOldRoot = animOldViewRoot;
+			effectiveOld = animOld;
+		} else {
+			effectiveOld = toTrackStates(withRootSpecialSectors(oldL, oldViewRoot, beforeCtx));
+		}
+
+		Map<DirectoryNode, Layout> extNew = withRootSpecialSectors(newL, newViewRoot, afterCtx);
+		animScanRoot = scanRoot;
+		animOldViewRoot = effectiveOldRoot;
 		animNewViewRoot = newViewRoot;
-		animOld = oldL;
-		animNew = newL;
-		animTracks = buildInitialTracks(oldViewRoot, newViewRoot, oldL, newL);
+		animOld = effectiveOld;
+		animNew = extNew;
+		animTracks = buildInitialTracks(effectiveOldRoot, newViewRoot, effectiveOld, extNew, scanRoot);
 		animFrameRendered = false;
 		animDurationNanos = ANIM_DURATION_NANOS;
-		animStartNanos = nanoClock.getAsLong();
+		animStartNanos = now;
 		animating = true;
 		animTimer.start();
 	}
@@ -226,6 +277,7 @@ public final class SunburstVisualization implements Visualization {
 	private void clearAnimationState() {
 		animating = false;
 		animFrameRendered = false;
+		animScanRoot = null;
 		animOldViewRoot = null;
 		animNewViewRoot = null;
 		animOld = Map.of();
@@ -524,46 +576,443 @@ public final class SunburstVisualization implements Visualization {
 		return l.sweepDeg() < MIN_VISIBLE_SWEEP_DEG || Math.toRadians(l.sweepDeg()) * outerRadius < 1;
 	}
 
-	private List<AnimTrack> buildInitialTracks(
-			DirectoryNode oldViewRoot, DirectoryNode newViewRoot,
-			Map<DirectoryNode, Layout> oldL, Map<DirectoryNode, Layout> newL) {
-		NodeColorResolver colors = host.colors();
-		List<AnimTrack> tracks = new ArrayList<>(oldL.size() + newL.size());
-		for (Map.Entry<DirectoryNode, Layout> entry : oldL.entrySet()) {
-			DirectoryNode n = entry.getKey();
-			Layout o = entry.getValue();
-			Layout w = newL.get(n);
-			Color color = colors.colorFor(n);
-			if (w != null) {
-				tracks.add(new AnimTrack(n, o.depth(), o.startDeg(), o.sweepDeg(), 1.0,
-						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
-			} else if (n == oldViewRoot) {
-				// Outgoing inner ring (drill-in): stay in place, fade out as the new viewRoot grows over it.
-				tracks.add(new AnimTrack(n, o.depth(), o.startDeg(), o.sweepDeg(), 1.0,
-						o.depth(), o.startDeg(), o.sweepDeg(), 0.0, color));
-			} else {
-				// Sibling/cousin not in new view: shrink in place.
-				tracks.add(new AnimTrack(n, o.depth(), o.startDeg(), o.sweepDeg(), 1.0,
-						o.depth(), o.startDeg() + o.sweepDeg() / 2.0, 0.0, 1.0, color));
+	private Map<DirectoryNode, Layout> withRootSpecialSectors(
+			Map<DirectoryNode, Layout> base, DirectoryNode rootForView, RenderContext ctx) {
+		if (ctx == null || rootForView == null || rootForView != ctx.scanRoot())
+			return base;
+		Volume target = ctx.target();
+		if (target == null || !target.volumeRoot() || target.totalBytes() <= 0)
+			return base;
+
+		double usedSweep = ctx.hideFreeSpace() ? 360.0 : target.usedFraction() * 360.0;
+		double startAngle = 90.0 - usedSweep / 2.0;
+		DirectoryNode scanRoot = ctx.scanRoot();
+		long scannedBytes = scanRoot != null ? scanRoot.totalBytes() : 0;
+		long unaccountedBytes = Math.max(0, target.usedBytes() - scannedBytes);
+
+		Map<DirectoryNode, Layout> copy = null;
+		if (unaccountedBytes > 0 && target.usedBytes() > 0) {
+			double unaccountedSweep = ((double) unaccountedBytes / target.usedBytes()) * usedSweep;
+			if (unaccountedSweep > MIN_VISIBLE_SWEEP_DEG) {
+				copy = new HashMap<>(base);
+				double unaccountedStart = startAngle + usedSweep - unaccountedSweep;
+				copy.put(SYNTHETIC_UNACCOUNTED_NODE,
+						new Layout(1, unaccountedStart, unaccountedSweep, host.scheme().surface().brighter()));
 			}
 		}
-		for (Map.Entry<DirectoryNode, Layout> entry : newL.entrySet()) {
-			DirectoryNode n = entry.getKey();
-			if (oldL.containsKey(n))
+		double freeSweep = 360.0 - usedSweep;
+		if (freeSweep > MIN_VISIBLE_SWEEP_DEG) {
+			if (copy == null)
+				copy = new HashMap<>(base);
+			double freeStart = startAngle + usedSweep;
+			copy.put(SYNTHETIC_FREE_NODE,
+					new Layout(1, freeStart, freeSweep, host.scheme().capacityTrack()));
+		}
+		return copy != null ? copy : base;
+	}
+
+	private static Map<DirectoryNode, TrackState> toTrackStates(Map<DirectoryNode, Layout> layout) {
+		Map<DirectoryNode, TrackState> out = new LinkedHashMap<>(layout.size());
+		for (Map.Entry<DirectoryNode, Layout> e : layout.entrySet()) {
+			Layout l = e.getValue();
+			out.put(e.getKey(), new TrackState(l.depth(), l.startDeg(), l.sweepDeg(), 1.0, l.color()));
+		}
+		return out;
+	}
+
+	private Map<DirectoryNode, TrackState> snapshotActiveStates(long now) {
+		long elapsed = Math.max(0L, now - animStartNanos);
+		double t = Math.min(1.0, elapsed / (double) animDurationNanos);
+		double e = easeOutCubic(t);
+		Map<DirectoryNode, TrackState> out = new LinkedHashMap<>(animTracks.size());
+		for (AnimTrack tr : animTracks) {
+			double sweep = lerp(tr.fromSweep, tr.toSweep, e);
+			double alpha = lerp(tr.fromAlpha, tr.toAlpha, e);
+			if (sweep < 0.05 || alpha <= 0.01)
 				continue;
-			Layout w = entry.getValue();
-			Color color = colors.colorFor(n);
-			if (n == newViewRoot) {
-				// Incoming inner ring (drill-out): fade in at destination.
-				tracks.add(new AnimTrack(n, w.depth(), w.startDeg(), w.sweepDeg(), 0.0,
+			double depth = lerp(tr.fromDepth, tr.toDepth, e);
+			double start = lerp(tr.fromStart, tr.toStart, e);
+			out.put(tr.node, new TrackState(depth, start, sweep, alpha, tr.color));
+		}
+		return out;
+	}
+
+	private static DirectoryNode inferScanRoot(DirectoryNode a, DirectoryNode b) {
+		DirectoryNode cur = a != null ? a : b;
+		while (cur != null && cur.parent() != null)
+			cur = cur.parent();
+		return cur;
+	}
+
+	private static Object sectorKey(DirectoryNode n) {
+		if (n != null && n.isFileSector() && n.path() != null && n.parent() != null)
+			return new FileSectorKey(n.parent(), n.path());
+		return n;
+	}
+
+	private Color colorForNode(DirectoryNode n, NodeColorResolver colors) {
+		if (n == SYNTHETIC_FREE_NODE)
+			return host.scheme().capacityTrack();
+		if (n == SYNTHETIC_UNACCOUNTED_NODE)
+			return host.scheme().surface().brighter();
+		return colors.colorFor(n);
+	}
+
+	private List<AnimTrack> buildInitialTracks(
+			DirectoryNode oldViewRoot, DirectoryNode newViewRoot,
+			Map<DirectoryNode, TrackState> oldL, Map<DirectoryNode, Layout> newL,
+			DirectoryNode scanRoot) {
+		NodeColorResolver colors = host.colors();
+		Map<Object, KeyedOld> oldByKey = new LinkedHashMap<>(oldL.size());
+		for (Map.Entry<DirectoryNode, TrackState> e : oldL.entrySet())
+			oldByKey.putIfAbsent(sectorKey(e.getKey()), new KeyedOld(e.getKey(), e.getValue()));
+
+		Map<Object, KeyedNew> newByKey = new LinkedHashMap<>(newL.size());
+		for (Map.Entry<DirectoryNode, Layout> e : newL.entrySet())
+			newByKey.putIfAbsent(sectorKey(e.getKey()), new KeyedNew(e.getKey(), e.getValue()));
+
+		if (isStrictAncestor(oldViewRoot, newViewRoot)) {
+			return buildDrillInTracks(oldViewRoot, newViewRoot, oldByKey, newByKey, scanRoot, colors);
+		}
+		if (isStrictAncestor(newViewRoot, oldViewRoot)) {
+			return buildDrillOutTracks(oldViewRoot, newViewRoot, oldByKey, newByKey, scanRoot, colors);
+		}
+		return buildSameRootTracks(oldViewRoot, oldByKey, newByKey, colors);
+	}
+
+	private List<AnimTrack> buildDrillInTracks(
+			DirectoryNode oldViewRoot, DirectoryNode newViewRoot,
+			Map<Object, KeyedOld> oldByKey, Map<Object, KeyedNew> newByKey,
+			DirectoryNode scanRoot, NodeColorResolver colors) {
+		// Locate the drilled branch in oldByKey (either newViewRoot itself or its deepest visible ancestor).
+		DirectoryNode branchAnchor = null;
+		for (DirectoryNode cur = newViewRoot; cur != null && cur != oldViewRoot; cur = cur.parent()) {
+			if (oldByKey.containsKey(cur)) {
+				branchAnchor = cur;
+				break;
+			}
+		}
+		KeyedOld branchOldEntry = branchAnchor != null ? oldByKey.get(branchAnchor) : null;
+		TrackState bOld = branchOldEntry != null ? branchOldEntry.state : null;
+
+		double radialDelta;
+		if (bOld != null && branchAnchor == newViewRoot && newByKey.containsKey(newViewRoot)) {
+			radialDelta = bOld.depth - newByKey.get(newViewRoot).layout.depth();
+		} else if (bOld != null) {
+			radialDelta = bOld.depth + treeDistance(branchAnchor, newViewRoot) - 1.0;
+		} else {
+			radialDelta = Math.max(0.0, treeDistance(oldViewRoot, newViewRoot) - (oldViewRoot == scanRoot ? 1 : 0));
+		}
+
+		// Align the drilled branch's starting angle by an integer multiple of 360° so its midpoint takes the
+		// shortest angular path to the drilled view's [90°, 450°] span (midpoint 270°), avoiding 270°-390° spins
+		// when drilling into right-half scanRoot folders ([-90°, +90°]).
+		double shiftD = 0.0;
+		double compMid = 270.0;
+		if (bOld != null) {
+			double oldMid = bOld.startDeg + bOld.sweepDeg * 0.5;
+			shiftD = 360.0 * Math.round((270.0 - oldMid) / 360.0);
+			double d0 = bOld.startDeg + shiftD;
+			double d1 = d0 + bOld.sweepDeg;
+			compMid = 0.5 * ((d1 - 360.0) + d0);
+		}
+
+		List<AnimTrack> tracks = new ArrayList<>(oldByKey.size() + newByKey.size());
+
+		for (Map.Entry<Object, KeyedOld> entry : oldByKey.entrySet()) {
+			Object key = entry.getKey();
+			DirectoryNode n = entry.getValue().node;
+			TrackState o = entry.getValue().state;
+			KeyedNew matched = newByKey.get(key);
+			if (matched != null) {
+				Layout w = matched.layout;
+				Color color = colorForNode(matched.node, colors);
+				tracks.add(new AnimTrack(matched.node,
+						o.depth, o.startDeg + shiftD, o.sweepDeg, o.alpha,
+						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
+			} else if (n == oldViewRoot || isStrictAncestor(n, newViewRoot)) {
+				// Enclosing ancestor ring: retract smoothly into the hub in radial lockstep with the advancing inner
+				// ring instead of ghost-fading in place underneath it.
+				Color color = colorForNode(n, colors);
+				double fromStart = n == oldViewRoot ? o.startDeg : o.startDeg + shiftD;
+				double toStart = n == oldViewRoot ? o.startDeg : 90.0;
+				double toSweep = n == oldViewRoot ? o.sweepDeg : 360.0;
+				tracks.add(new AnimTrack(n,
+						o.depth, fromStart, o.sweepDeg, o.alpha,
+						o.depth - radialDelta, toStart, toSweep, o.alpha, color));
+			} else if (isStrictAncestor(newViewRoot, n) && bOld != null) {
+				// Disappearing descendant inside the drilled subtree (e.g. scan-time aggregate replaced by cached
+				// file sectors): ride inside nearest matched ancestor while fading out.
+				DirectoryNode anc = findMatchedAncestor(n.parent(), newViewRoot, oldByKey, newByKey);
+				TrackState oA = oldByKey.get(anc) != null ? oldByKey.get(anc).state : bOld;
+				Layout wA = newByKey.get(anc) != null ? newByKey.get(anc).layout : new Layout(1, 90.0, 360.0, o.color);
+				double[] mapped = mapAngleRelative(o.startDeg + shiftD, o.sweepDeg,
+						oA.startDeg + shiftD, oA.sweepDeg, wA.startDeg(), wA.sweepDeg());
+				Color color = colorForNode(n, colors);
+				tracks.add(new AnimTrack(n,
+						o.depth, o.startDeg + shiftD, o.sweepDeg, o.alpha,
+						o.depth - (oA.depth - wA.depth()), mapped[0], mapped[1], 0.0, color));
+			} else if (bOld != null) {
+				// Outside sibling / cousin / Free / Unaccounted: fan-fold closed toward 12 o'clock (90°) while
+				// sliding inward in concentric radial lockstep with the expanding drilled sector.
+				double outMid = o.startDeg + o.sweepDeg * 0.5;
+				double shiftOut = 360.0 * Math.round((compMid - outMid) / 360.0);
+				Color color = colorForNode(n, colors);
+				tracks.add(new AnimTrack(n,
+						o.depth, o.startDeg + shiftOut, o.sweepDeg, o.alpha,
+						o.depth - radialDelta, 90.0, 0.0, o.alpha, color));
+			} else {
+				Color color = colorForNode(n, colors);
+				tracks.add(new AnimTrack(n,
+						o.depth, o.startDeg, o.sweepDeg, o.alpha,
+						o.depth, o.startDeg + o.sweepDeg * 0.5, 0.0, 0.0, color));
+			}
+		}
+
+		// Newly visible deeper descendants of newViewRoot: ride inward radially and expand angularly inside their
+		// nearest matched ancestor while fading in cleanly.
+		for (Map.Entry<Object, KeyedNew> entry : newByKey.entrySet()) {
+			Object key = entry.getKey();
+			if (oldByKey.containsKey(key))
+				continue;
+			DirectoryNode n = entry.getValue().node;
+			Layout w = entry.getValue().layout;
+			Color color = colorForNode(n, colors);
+			if (bOld != null) {
+				DirectoryNode startSearch = n != null && n != newViewRoot ? n.parent() : newViewRoot;
+				DirectoryNode anc = findMatchedAncestor(startSearch, newViewRoot, oldByKey, newByKey);
+				TrackState oA = oldByKey.get(anc) != null ? oldByKey.get(anc).state : bOld;
+				Layout wA = newByKey.get(anc) != null ? newByKey.get(anc).layout : new Layout(1, 90.0, 360.0, color);
+				double[] mapped = mapAngleRelative(w.startDeg(), w.sweepDeg(),
+						wA.startDeg(), wA.sweepDeg(), oA.startDeg + shiftD, oA.sweepDeg);
+				double fromDepth = w.depth() + (oA.depth - wA.depth());
+				tracks.add(new AnimTrack(n,
+						fromDepth, mapped[0], mapped[1], 0.0,
 						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
 			} else {
-				// Newly visible deep node: grow from a point.
-				tracks.add(new AnimTrack(n, w.depth(), w.startDeg() + w.sweepDeg() / 2.0, 0.0, 1.0,
+				tracks.add(new AnimTrack(n,
+						w.depth(), w.startDeg() + w.sweepDeg() * 0.5, 0.0, 0.0,
 						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
 			}
 		}
 		return tracks;
+	}
+
+	private List<AnimTrack> buildDrillOutTracks(
+			DirectoryNode oldViewRoot, DirectoryNode newViewRoot,
+			Map<Object, KeyedOld> oldByKey, Map<Object, KeyedNew> newByKey,
+			DirectoryNode scanRoot, NodeColorResolver colors) {
+		DirectoryNode branchAnchor = null;
+		for (DirectoryNode cur = oldViewRoot; cur != null && cur != newViewRoot; cur = cur.parent()) {
+			if (newByKey.containsKey(cur)) {
+				branchAnchor = cur;
+				break;
+			}
+		}
+		KeyedNew branchNewEntry = branchAnchor != null ? newByKey.get(branchAnchor) : null;
+		Layout bNew = branchNewEntry != null ? branchNewEntry.layout : null;
+		TrackState oldRootState = oldByKey.get(oldViewRoot) != null ? oldByKey.get(oldViewRoot).state : null;
+
+		double radialDelta;
+		if (bNew != null && branchAnchor == oldViewRoot && oldRootState != null) {
+			radialDelta = bNew.depth() - oldRootState.depth;
+		} else if (bNew != null) {
+			radialDelta = bNew.depth() + treeDistance(branchAnchor, oldViewRoot) - 1.0;
+		} else {
+			radialDelta = Math.max(0.0, treeDistance(newViewRoot, oldViewRoot) - (newViewRoot == scanRoot ? 1 : 0));
+		}
+
+		double oldSpanMid = oldRootState != null ? oldRootState.startDeg + oldRootState.sweepDeg * 0.5 : 270.0;
+		double shiftOld = 0.0;
+		double s0 = 90.0;
+		double compMid = 270.0;
+		if (bNew != null) {
+			double bNewMid = bNew.startDeg() + bNew.sweepDeg() * 0.5;
+			shiftOld = 360.0 * Math.round((bNewMid - oldSpanMid) / 360.0);
+			s0 = (oldRootState != null ? oldRootState.startDeg : 90.0) + shiftOld;
+			double d0 = bNew.startDeg();
+			double d1 = d0 + bNew.sweepDeg();
+			compMid = 0.5 * ((d1 - 360.0) + d0);
+		}
+
+		List<AnimTrack> tracks = new ArrayList<>(oldByKey.size() + newByKey.size());
+
+		for (Map.Entry<Object, KeyedOld> entry : oldByKey.entrySet()) {
+			Object key = entry.getKey();
+			DirectoryNode n = entry.getValue().node;
+			TrackState o = entry.getValue().state;
+			KeyedNew matched = newByKey.get(key);
+			if (matched != null) {
+				Layout w = matched.layout;
+				Color color = colorForNode(matched.node, colors);
+				boolean inOldBranch = n == oldViewRoot || isStrictAncestor(oldViewRoot, n);
+				double fromStart = inOldBranch ? o.startDeg + shiftOld
+						: o.startDeg + 360.0 * Math.round(
+								((w.startDeg() + w.sweepDeg() * 0.5) - (o.startDeg + o.sweepDeg * 0.5)) / 360.0);
+				tracks.add(new AnimTrack(matched.node,
+						o.depth, fromStart, o.sweepDeg, o.alpha,
+						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
+			} else if (bNew != null && (n == oldViewRoot || isStrictAncestor(oldViewRoot, n))) {
+				// Culled descendant of oldViewRoot (either pushed outward past MAX_DEPTH, narrowed < 0.6°, or a
+				// < 1 GB file sector): glide outward radially and map inside nearest surviving ancestor while fading out.
+				DirectoryNode startSearch = n != oldViewRoot ? n.parent() : oldViewRoot;
+				DirectoryNode anc = findMatchedAncestor(startSearch, branchAnchor, oldByKey, newByKey);
+				TrackState oA = oldByKey.get(anc) != null ? oldByKey.get(anc).state
+						: (oldRootState != null ? oldRootState : new TrackState(1, 90.0, 360.0, 1.0, o.color));
+				Layout wA = newByKey.get(anc) != null ? newByKey.get(anc).layout : bNew;
+				double[] mapped = mapAngleRelative(o.startDeg + shiftOld, o.sweepDeg,
+						oA.startDeg + shiftOld, oA.sweepDeg, wA.startDeg(), wA.sweepDeg());
+				double depthShift = (anc == branchAnchor && branchAnchor != oldViewRoot)
+						? radialDelta : (wA.depth() - oA.depth);
+				Color color = colorForNode(n, colors);
+				tracks.add(new AnimTrack(n,
+						o.depth, o.startDeg + shiftOld, o.sweepDeg, o.alpha,
+						o.depth + depthShift, mapped[0], mapped[1], 0.0, color));
+			} else {
+				Color color = colorForNode(n, colors);
+				tracks.add(new AnimTrack(n,
+						o.depth, o.startDeg, o.sweepDeg, o.alpha,
+						o.depth, o.startDeg + o.sweepDeg * 0.5, 0.0, 0.0, color));
+			}
+		}
+
+		for (Map.Entry<Object, KeyedNew> entry : newByKey.entrySet()) {
+			Object key = entry.getKey();
+			if (oldByKey.containsKey(key))
+				continue;
+			DirectoryNode n = entry.getValue().node;
+			Layout w = entry.getValue().layout;
+			Color color = colorForNode(n, colors);
+			if (n == newViewRoot || isStrictAncestor(n, oldViewRoot)) {
+				// Enclosing parent/ancestor ring emerging discreetly out from the hub in telescoping radial lockstep
+				// (depth: w.depth - radialDelta -> w.depth) with full opacity so no dark/translucent gap opens.
+				double fromStart = n == newViewRoot ? w.startDeg() : s0;
+				double fromSweep = n == newViewRoot ? w.sweepDeg() : 360.0;
+				tracks.add(new AnimTrack(n,
+						w.depth() - radialDelta, fromStart, fromSweep, 1.0,
+						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
+			} else if (bNew != null && isStrictAncestor(oldViewRoot, n)) {
+				// Rare newly-appearing node inside oldViewRoot on drill-out (e.g. scan-time aggregate restored).
+				DirectoryNode anc = findMatchedAncestor(n.parent(), branchAnchor, oldByKey, newByKey);
+				TrackState oA = oldByKey.get(anc) != null ? oldByKey.get(anc).state
+						: (oldRootState != null ? oldRootState : new TrackState(1, 90.0, 360.0, 1.0, color));
+				Layout wA = newByKey.get(anc) != null ? newByKey.get(anc).layout : bNew;
+				double[] mapped = mapAngleRelative(w.startDeg(), w.sweepDeg(),
+						wA.startDeg(), wA.sweepDeg(), oA.startDeg + shiftOld, oA.sweepDeg);
+				tracks.add(new AnimTrack(n,
+						w.depth() - (wA.depth() - oA.depth), mapped[0], mapped[1], 0.0,
+						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
+			} else if (bNew != null) {
+				// Incoming outside sibling / cousin / Free / Unaccounted: fan-unfold smoothly from the seam s0 while
+				// advancing radially outward in concentric lockstep.
+				double wMid = w.startDeg() + w.sweepDeg() * 0.5;
+				double m = Math.round((compMid - wMid) / 360.0);
+				double fromStart = s0 - 360.0 * m;
+				tracks.add(new AnimTrack(n,
+						w.depth() - radialDelta, fromStart, 0.0, 1.0,
+						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
+			} else {
+				tracks.add(new AnimTrack(n,
+						w.depth(), w.startDeg() + w.sweepDeg() * 0.5, 0.0, 0.0,
+						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
+			}
+		}
+		return tracks;
+	}
+
+	private List<AnimTrack> buildSameRootTracks(
+			DirectoryNode viewRoot,
+			Map<Object, KeyedOld> oldByKey, Map<Object, KeyedNew> newByKey,
+			NodeColorResolver colors) {
+		List<AnimTrack> tracks = new ArrayList<>(oldByKey.size() + newByKey.size());
+		for (Map.Entry<Object, KeyedOld> entry : oldByKey.entrySet()) {
+			Object key = entry.getKey();
+			DirectoryNode n = entry.getValue().node;
+			TrackState o = entry.getValue().state;
+			KeyedNew matched = newByKey.get(key);
+			if (matched != null) {
+				Layout w = matched.layout;
+				Color color = colorForNode(matched.node, colors);
+				double toStart = w.startDeg() + 360.0 * Math.round(
+						((o.startDeg + o.sweepDeg * 0.5) - (w.startDeg() + w.sweepDeg() * 0.5)) / 360.0);
+				tracks.add(new AnimTrack(matched.node,
+						o.depth, o.startDeg, o.sweepDeg, o.alpha,
+						w.depth(), toStart, w.sweepDeg(), 1.0, color));
+			} else {
+				// Disappearing sector (Free Space on H toggle, or deleted folder/file subtree): collapse to the
+				// topmost disappearing ancestor's midpoint so surviving neighbors close seamlessly over it.
+				TrackState topDeleted = findTopmostRemovedOld(n, viewRoot, o, oldByKey, newByKey);
+				double collapseAngle = topDeleted.startDeg + topDeleted.sweepDeg * 0.5;
+				Color color = colorForNode(n, colors);
+				tracks.add(new AnimTrack(n,
+						o.depth, o.startDeg, o.sweepDeg, o.alpha,
+						o.depth, collapseAngle, 0.0, o.alpha, color));
+			}
+		}
+		for (Map.Entry<Object, KeyedNew> entry : newByKey.entrySet()) {
+			Object key = entry.getKey();
+			if (oldByKey.containsKey(key))
+				continue;
+			DirectoryNode n = entry.getValue().node;
+			Layout w = entry.getValue().layout;
+			Color color = colorForNode(n, colors);
+			tracks.add(new AnimTrack(n,
+					w.depth(), w.startDeg() + w.sweepDeg() * 0.5, 0.0, 1.0,
+					w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
+		}
+		return tracks;
+	}
+
+	private static TrackState findTopmostRemovedOld(
+			DirectoryNode node, DirectoryNode viewRoot, TrackState fallback,
+			Map<Object, KeyedOld> oldByKey, Map<Object, KeyedNew> newByKey) {
+		TrackState topmost = fallback;
+		if (node != null) {
+			for (DirectoryNode cur = node.parent(); cur != null && cur != viewRoot; cur = cur.parent()) {
+				if (newByKey.containsKey(cur))
+					break;
+				KeyedOld ko = oldByKey.get(cur);
+				if (ko != null)
+					topmost = ko.state;
+			}
+		}
+		return topmost;
+	}
+
+	private static DirectoryNode findMatchedAncestor(
+			DirectoryNode start, DirectoryNode rootBound,
+			Map<Object, KeyedOld> oldByKey, Map<Object, KeyedNew> newByKey) {
+		for (DirectoryNode cur = start; cur != null && cur != rootBound; cur = cur.parent()) {
+			if (oldByKey.containsKey(cur) && newByKey.containsKey(cur))
+				return cur;
+		}
+		return rootBound;
+	}
+
+	private static double[] mapAngleRelative(
+			double start, double sweep, double srcStart, double srcSweep, double dstStart, double dstSweep) {
+		if (srcSweep <= 1e-6)
+			return new double[] {dstStart + dstSweep * 0.5, 0.0};
+		double u = (start - srcStart) / srcSweep;
+		double frac = sweep / srcSweep;
+		return new double[] {dstStart + u * dstSweep, frac * dstSweep};
+	}
+
+	private static boolean isStrictAncestor(DirectoryNode candidateAncestor, DirectoryNode node) {
+		if (candidateAncestor == null || node == null)
+			return false;
+		for (DirectoryNode cur = node.parent(); cur != null; cur = cur.parent()) {
+			if (cur == candidateAncestor)
+				return true;
+		}
+		return false;
+	}
+
+	private static int treeDistance(DirectoryNode ancestor, DirectoryNode descendant) {
+		int d = 0;
+		for (DirectoryNode cur = descendant; cur != null && cur != ancestor; cur = cur.parent())
+			d++;
+		return d;
 	}
 
 	/**
@@ -577,7 +1026,14 @@ public final class SunburstVisualization implements Visualization {
 		double e = easeOutCubic(t);
 
 		NodeColorResolver colors = host.colors();
-		Set<DirectoryNode> seen = Collections.newSetFromMap(new IdentityHashMap<>(animTracks.size() + updatedNew.size()));
+		Map<Object, KeyedNew> remainingNew = new LinkedHashMap<>(updatedNew.size());
+		Map<DirectoryNode, Layout> targetByNode = new HashMap<>(updatedNew.size());
+		for (Map.Entry<DirectoryNode, Layout> entry : updatedNew.entrySet()) {
+			remainingNew.putIfAbsent(sectorKey(entry.getKey()), new KeyedNew(entry.getKey(), entry.getValue()));
+			targetByNode.put(entry.getKey(), entry.getValue());
+		}
+
+		Map<DirectoryNode, TrackState> currentByNode = new HashMap<>(animTracks.size());
 		List<AnimTrack> retargeted = new ArrayList<>(animTracks.size() + updatedNew.size());
 
 		for (AnimTrack tr : animTracks) {
@@ -585,17 +1041,23 @@ public final class SunburstVisualization implements Visualization {
 			double curStart = lerp(tr.fromStart, tr.toStart, e);
 			double curSweep = lerp(tr.fromSweep, tr.toSweep, e);
 			double curAlpha = lerp(tr.fromAlpha, tr.toAlpha, e);
-			seen.add(tr.node);
+			currentByNode.put(tr.node, new TrackState(curDepth, curStart, curSweep, curAlpha, tr.color));
 
-			Layout w = updatedNew.get(tr.node);
-			Color refreshedColor = colors.colorFor(tr.node);
-			if (w != null) {
-				retargeted.add(new AnimTrack(tr.node, curDepth, curStart, curSweep, curAlpha,
-						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, refreshedColor));
+			KeyedNew matched = remainingNew.remove(sectorKey(tr.node));
+			if (matched != null) {
+				Layout w = matched.layout;
+				Color refreshedColor = colorForNode(matched.node, colors);
+				// Shift toStart (never curStart!) by 360*k so e=0 stays IEEE-754 bit-identical while avoiding 360° spin.
+				double toStart = w.startDeg() + 360.0 * Math.round(
+						((curStart + curSweep * 0.5) - (w.startDeg() + w.sweepDeg() * 0.5)) / 360.0);
+				retargeted.add(new AnimTrack(matched.node, curDepth, curStart, curSweep, curAlpha,
+						w.depth(), toStart, w.sweepDeg(), 1.0, refreshedColor));
 			} else if (curSweep >= 0.05 && curAlpha > 0.001) {
-				if (tr.toAlpha == 0.0) {
+				Color refreshedColor = colorForNode(tr.node, colors);
+				if (tr.toAlpha == 0.0 || tr.toDepth <= 0.0 || tr.toSweep == 0.0) {
+					// Preserve outgoing hub-retraction, fan-fold, or rim-fade trajectories undisturbed.
 					retargeted.add(new AnimTrack(tr.node, curDepth, curStart, curSweep, curAlpha,
-							tr.toDepth, tr.toStart, tr.toSweep, 0.0, refreshedColor));
+							tr.toDepth, tr.toStart, tr.toSweep, tr.toAlpha, refreshedColor));
 				} else {
 					retargeted.add(new AnimTrack(tr.node, curDepth, curStart, curSweep, curAlpha,
 							curDepth, curStart + curSweep / 2.0, 0.0, curAlpha, refreshedColor));
@@ -603,19 +1065,35 @@ public final class SunburstVisualization implements Visualization {
 			}
 		}
 
-		for (Map.Entry<DirectoryNode, Layout> entry : updatedNew.entrySet()) {
-			DirectoryNode n = entry.getKey();
-			if (seen.contains(n))
-				continue;
-			Layout w = entry.getValue();
-			Color color = colors.colorFor(n);
+		for (KeyedNew added : remainingNew.values()) {
+			DirectoryNode n = added.node;
+			Layout w = added.layout;
+			Color color = colorForNode(n, colors);
 			if (n == animNewViewRoot) {
-				retargeted.add(new AnimTrack(n, w.depth(), w.startDeg(), w.sweepDeg(), 0.0,
+				retargeted.add(new AnimTrack(n, w.depth() - 1.0, w.startDeg(), w.sweepDeg(), 1.0,
 						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
-			} else {
-				retargeted.add(new AnimTrack(n, w.depth(), w.startDeg() + w.sweepDeg() / 2.0, 0.0, 1.0,
-						w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
+				continue;
 			}
+			double fromDepth = w.depth();
+			double fromStart = w.startDeg() + w.sweepDeg() * 0.5;
+			if (n != null) {
+				for (DirectoryNode p = n.parent(); p != null; p = p.parent()) {
+					TrackState curP = currentByNode.get(p);
+					Layout tgtP = targetByNode.get(p);
+					if (curP != null && tgtP != null && tgtP.sweepDeg() > 1e-6) {
+						double uMid = (w.startDeg() + w.sweepDeg() * 0.5 - tgtP.startDeg()) / tgtP.sweepDeg();
+						fromStart = curP.startDeg + uMid * curP.sweepDeg;
+						fromDepth = curP.depth + (w.depth() - tgtP.depth());
+						break;
+					}
+					if (p == animNewViewRoot)
+						break;
+				}
+			}
+			double toStart = w.startDeg() + 360.0 * Math.round(
+					(fromStart - (w.startDeg() + w.sweepDeg() * 0.5)) / 360.0);
+			retargeted.add(new AnimTrack(n, fromDepth, fromStart, 0.0, 1.0,
+					w.depth(), toStart, w.sweepDeg(), 1.0, color));
 		}
 
 		long remaining = Math.max(0L, animDurationNanos - elapsed);
@@ -639,7 +1117,9 @@ public final class SunburstVisualization implements Visualization {
 				continue;
 			double depth = lerp(tr.fromDepth, tr.toDepth, e);
 			double r1 = Math.max(1, ringInnerR(depth, normalW, thinW));
-			double r2 = Math.max(r1 + 1, ringInnerR(depth + 1, normalW, thinW));
+			double r2 = ringInnerR(depth + 1, normalW, thinW);
+			if (r2 - r1 < 0.5)
+				continue;
 			if (Math.toRadians(sweep) * r2 < MIN_ANIM_ARC_PX)
 				continue;
 			double alpha = (tr.node.isDone() ? 1.0 : 0.45) * lerp(tr.fromAlpha, tr.toAlpha, e);
@@ -730,19 +1210,19 @@ public final class SunburstVisualization implements Visualization {
 		}
 
 		g.setFill(host.scheme().textPrimary());
-		g.setFont(Font.font("Segoe UI", FontWeight.SEMI_BOLD, 14));
+		g.setFont(HUB_TITLE_FONT);
 		g.setTextAlign(TextAlignment.CENTER);
 		g.setTextBaseline(VPos.CENTER);
 		g.fillText(truncate(title, 18), cx, cy - 10, HUB_RADIUS * 1.7);
 
 		g.setFill(host.scheme().textMuted());
-		g.setFont(Font.font("Segoe UI", 11));
+		g.setFont(HUB_SUBTITLE_FONT);
 		g.fillText(subtitle, cx, cy + 8, HUB_RADIUS * 1.7);
 
 		// Third line: only during scan, current path tail.
 		if (ctx.scanning() && ctx.hoverNode() == null && !ctx.hoveringHub() && ctx.progressPath() != null) {
 			g.setFill(host.scheme().textMuted().deriveColor(0, 1, 1, 0.6));
-			g.setFont(Font.font("Segoe UI", 10));
+			g.setFont(HUB_PATH_FONT);
 			g.fillText(truncate(tailPath(ctx.progressPath()), 22), cx, cy + 24, HUB_RADIUS * 1.85);
 		}
 
@@ -788,7 +1268,7 @@ public final class SunburstVisualization implements Visualization {
 		g.setFill(host.scheme().textMuted());
 		g.setTextAlign(TextAlignment.CENTER);
 		g.setTextBaseline(VPos.CENTER);
-		g.setFont(Font.font("Segoe UI", 13));
+		g.setFont(CENTER_FONT);
 		g.fillText(text, cx, cy);
 	}
 
@@ -841,6 +1321,18 @@ public final class SunburstVisualization implements Visualization {
 	 * radii smoothly between depth steps.
 	 */
 	public record Layout(double depth, double startDeg, double sweepDeg, Color color) {
+	}
+
+	private record FileSectorKey(DirectoryNode parent, Path path) {
+	}
+
+	private record TrackState(double depth, double startDeg, double sweepDeg, double alpha, Color color) {
+	}
+
+	private record KeyedOld(DirectoryNode node, TrackState state) {
+	}
+
+	private record KeyedNew(DirectoryNode node, Layout layout) {
 	}
 
 	/** Pre-computed interpolation track for one sector across an animation, holding reusable per-frame scratch state. */
