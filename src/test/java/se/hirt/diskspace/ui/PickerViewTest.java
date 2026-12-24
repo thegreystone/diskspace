@@ -39,9 +39,12 @@ import org.junit.jupiter.api.condition.DisabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
+import se.hirt.diskspace.model.StorageProfile;
+import se.hirt.diskspace.model.Volume;
 import se.hirt.diskspace.ui.theme.ColorScheme;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static se.hirt.diskspace.ui.FxTestSupport.onFxThread;
 
@@ -72,5 +75,23 @@ class PickerViewTest {
 				return null;
 			});
 		}
+	}
+
+	@Test
+	void volumeTooltipShowsAlignedReservedLineOnlyWhenReservedIsPositive() {
+		Volume ext4 = new Volume("/", "/dev/nvme0n1p2", Path.of("/"),
+				2_000_000_000_000L, 1_780_000_000_000L, 120_000_000_000L, "ext4", StorageProfile.SSD, true,
+				100_000_000_000L);
+		String withReserved = PickerView.buildVolumeTooltip(ext4);
+		assertTrue(withReserved.contains("Reserved :"), withReserved);
+		assertTrue(withReserved.contains("Used     :"), withReserved);
+		assertTrue(withReserved.contains("Free     :"), withReserved);
+		assertTrue(withReserved.contains("Total    :"), withReserved);
+
+		Volume xfs = new Volume("/", "/dev/sda1", Path.of("/"),
+				2_000_000_000_000L, 1_880_000_000_000L, 120_000_000_000L, "xfs", StorageProfile.SSD, true, 0L);
+		String withoutReserved = PickerView.buildVolumeTooltip(xfs);
+		assertFalse(withoutReserved.contains("Reserved"), withoutReserved);
+		assertTrue(withoutReserved.contains("Used  :"), withoutReserved);
 	}
 }

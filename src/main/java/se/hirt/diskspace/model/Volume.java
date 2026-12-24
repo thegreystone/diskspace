@@ -38,7 +38,8 @@ import java.util.Objects;
 import java.util.Optional;
 
 public record Volume(String displayName, String deviceName, Path root, long totalBytes, long usableBytes,
-                     long usedBytes, String fsType, StorageProfile storageProfile, boolean volumeRoot) {
+                     long usedBytes, String fsType, StorageProfile storageProfile, boolean volumeRoot,
+                     long reservedBytes) {
 
 	private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(Volume.class.getName());
 	static final Path MAC_APFS_DATA_VOLUME = Path.of("/System/Volumes/Data");
@@ -47,21 +48,29 @@ public record Volume(String displayName, String deviceName, Path root, long tota
 			String displayName, String deviceName, Path root,
 			long totalBytes, long usableBytes, long usedBytes,
 			String fsType, StorageProfile storageProfile) {
-		this(displayName, deviceName, root, totalBytes, usableBytes, usedBytes, fsType, storageProfile, true);
+		this(displayName, deviceName, root, totalBytes, usableBytes, usedBytes, fsType, storageProfile, true, 0L);
+	}
+
+	public Volume(
+			String displayName, String deviceName, Path root,
+			long totalBytes, long usableBytes, long usedBytes,
+			String fsType, StorageProfile storageProfile, boolean volumeRoot) {
+		this(displayName, deviceName, root, totalBytes, usableBytes, usedBytes, fsType, storageProfile, volumeRoot, 0L);
 	}
 
 	public double usedFraction() {
-		return totalBytes == 0 ? 0.0 : (double) usedBytes / (double) totalBytes;
+		return totalBytes <= 0L ? 0.0 : Math.clamp((double) usedBytes / (double) totalBytes, 0.0, 1.0);
 	}
 
 	public Volume withStorageProfile(StorageProfile profile) {
-		return new Volume(displayName, deviceName, root, totalBytes, usableBytes, usedBytes, fsType, profile, volumeRoot);
+		return new Volume(displayName, deviceName, root, totalBytes, usableBytes, usedBytes, fsType, profile,
+				volumeRoot, reservedBytes);
 	}
 
 	/**
 	 * Re-queries backing {@link FileStore} capacity when {@code volumeRoot == true}, preserving macOS APFS per-volume
-	 * usage semantics via {@link #computeUsedBytes(Path, long, long)}. Returns {@code this} unchanged when
-	 * {@code !volumeRoot} or if the store cannot be queried.
+	 * usage semantics and Linux/Unix reserved-block accounting via {@link #computeSpaceUsage}. Returns {@code this}
+	 * unchanged when {@code !volumeRoot} or if the store cannot be queried.
 	 * <p><b>May block on unresponsive media</b> — call off the JavaFX Application Thread.
 	 */
 	public Volume refreshSpace() {
@@ -71,23 +80,85 @@ public record Volume(String displayName, String deviceName, Path root, long tota
 			FileStore store = Files.getFileStore(root);
 			long total = store.getTotalSpace();
 			long usable = store.getUsableSpace();
-			long used = computeUsedBytes(root, total, usable);
-			return new Volume(displayName, deviceName, root, total, usable, used, fsType, storageProfile, true);
+			long unallocated = safeUnallocatedSpace(store, total, usable);
+			SpaceUsage usage = computeSpaceUsage(root, total, usable, unallocated, true);
+			return new Volume(displayName, deviceName, root, total, usable, usage.usedBytes(), fsType, storageProfile,
+					true, usage.reservedBytes());
 		} catch (Exception ignore) {
 			return this;
 		}
 	}
 
+	record SpaceUsage(long usedBytes, long reservedBytes) {
+	}
+
 	/**
-	 * On macOS APFS, Java NIO's {@code totalSpace − usableSpace} is the *container* used (system snapshot + Data +
-	 * Preboot + VM + snapshots). We want the per-volume Used, which only {@code df}'s {@code Used} column reports
-	 * correctly. Falls back to the Java NIO calculation when {@code df} is unavailable or this isn't macOS.
+	 * Safely queries {@link FileStore#getUnallocatedSpace()} (Unix {@code statvfs.f_bfree * f_frsize}).
+	 * <p>On Windows ({@code windows == true}), {@code GetDiskFreeSpaceExW} reports caller-quota-bounded
+	 * {@code totalBytes} and {@code usableBytes} alongside physical-disk-wide {@code getUnallocatedSpace()}, so
+	 * {@code unallocated} is not comparable to {@code totalBytes} and we treat it as {@code usableBytes}. Likewise, if a
+	 * quota-mounted filesystem ever reports {@code raw > totalBytes} (or {@code raw < 0}), {@code raw} comes from an
+	 * unscaled backing pool and falls back to {@code Math.min(clampedUsable, totalBytes)}.</p>
 	 */
-	private static long computeUsedBytes(Path scanRoot, long totalBytes, long usableBytes) {
-		long mac = MacVolumeInfo.spaceUsed(scanRoot);
-		if (mac >= 0)
-			return mac;
-		return Math.max(0L, totalBytes - usableBytes);
+	static long safeUnallocatedSpace(FileStore store, long totalBytes, long usableBytes) {
+		return safeUnallocatedSpace(store, totalBytes, usableBytes, java.io.File.separatorChar == '\\');
+	}
+
+	static long safeUnallocatedSpace(FileStore store, long totalBytes, long usableBytes, boolean windows) {
+		long clampedUsable = Math.max(0L, usableBytes);
+		if (totalBytes < 0L)
+			return clampedUsable;
+		long lo = Math.min(clampedUsable, totalBytes);
+		if (windows)
+			return lo;
+		try {
+			long raw = store.getUnallocatedSpace();
+			if (raw < 0L || raw > totalBytes)
+				return lo;
+			return Math.max(lo, raw);
+		} catch (Exception ignore) {
+			return lo;
+		}
+	}
+
+	/**
+	 * Computes volume {@code usedBytes} and {@code reservedBytes}. On macOS APFS, {@code df}'s {@code Used} column
+	 * ({@link MacVolumeInfo#spaceUsed}) reports per-volume usage and leaves {@code reservedBytes = 0} (container-level
+	 * overhead stays in {@link MacHiddenSpace}). On Windows (or whenever {@code unallocatedBytes > totalBytes}, e.g.
+	 * per-user disk/dataset quotas where {@code totalBytes} and {@code usableBytes} are quota-scoped while
+	 * {@code unallocatedBytes} reflects physical pool free space), {@code unallocatedBytes} is treated as
+	 * {@code usableBytes} ({@code reservedBytes = 0}). On POSIX filesystems with root-reserved blocks (e.g. Linux ext4),
+	 * {@code usedBytes = max(0, total - unallocated)} matches {@code df}'s {@code Used} column and
+	 * {@code reservedBytes = max(0, unallocated - usable)} captures the root-reserved blocks without inflating "Other".
+	 */
+	private static SpaceUsage computeSpaceUsage(
+			Path scanRoot, long totalBytes, long usableBytes, long unallocatedBytes, boolean volumeRoot) {
+		long mac = volumeRoot ? MacVolumeInfo.spaceUsed(scanRoot) : -1L;
+		return computeSpaceUsage(totalBytes, usableBytes, unallocatedBytes, mac, volumeRoot,
+				java.io.File.separatorChar == '\\');
+	}
+
+	static SpaceUsage computeSpaceUsage(
+			long totalBytes, long usableBytes, long unallocatedBytes, long macSpaceUsed, boolean volumeRoot) {
+		return computeSpaceUsage(totalBytes, usableBytes, unallocatedBytes, macSpaceUsed, volumeRoot, false);
+	}
+
+	static SpaceUsage computeSpaceUsage(
+			long totalBytes, long usableBytes, long unallocatedBytes, long macSpaceUsed, boolean volumeRoot,
+			boolean windows) {
+		if (volumeRoot && macSpaceUsed >= 0L) {
+			return new SpaceUsage(macSpaceUsed, 0L);
+		}
+		long clampedUsable = totalBytes >= 0L ? Math.min(Math.max(0L, usableBytes), totalBytes)
+				: Math.max(0L, usableBytes);
+		boolean incompatibleUnallocated = windows || unallocatedBytes < 0L
+				|| (totalBytes >= 0L && unallocatedBytes > totalBytes);
+		long clampedUnallocated = incompatibleUnallocated
+				? clampedUsable
+				: Math.max(clampedUsable, unallocatedBytes);
+		long used = Math.max(0L, totalBytes - clampedUnallocated);
+		long reserved = volumeRoot ? Math.max(0L, clampedUnallocated - clampedUsable) : 0L;
+		return new SpaceUsage(used, reserved);
 	}
 
 	/**
@@ -163,11 +234,12 @@ public record Volume(String displayName, String deviceName, Path root, long tota
 			String displayName = resolveDisplayName(root, deviceName);
 			long total = store.getTotalSpace();
 			long usable = store.getUsableSpace();
-			long used = computeUsedBytes(scanRoot, total, usable);
+			long unallocated = safeUnallocatedSpace(store, total, usable);
+			SpaceUsage usage = computeSpaceUsage(scanRoot, total, usable, unallocated, true);
 			LOG.info(String.format("Volume: root=%s scanRoot=%s device=%s display=%s type=%s", root, scanRoot,
 					deviceName, displayName, store.type()));
-			return new Volume(displayName, deviceName, scanRoot, total, usable, used, store.type(),
-					StorageProfile.UNKNOWN);
+			return new Volume(displayName, deviceName, scanRoot, total, usable, usage.usedBytes(), store.type(),
+					StorageProfile.UNKNOWN, true, usage.reservedBytes());
 		} catch (Exception ignore) {
 			// Volume not accessible (offline drive, permission denied) — skip silently.
 			return null;
@@ -236,7 +308,8 @@ public record Volume(String displayName, String deviceName, Path root, long tota
 					: subfolderDisplayName(resolved);
 			long total = store.getTotalSpace();
 			long usable = store.getUsableSpace();
-			long used = volumeRoot ? computeUsedBytes(scanRoot, total, usable) : Math.max(0L, total - usable);
+			long unallocated = safeUnallocatedSpace(store, total, usable);
+			SpaceUsage usage = computeSpaceUsage(scanRoot, total, usable, unallocated, volumeRoot);
 			// Build with UNKNOWN, then route through enrichWithStorageProfiles so the
 			// native fast path used by enumerate() (Capabilities.STORAGE_PROBE on
 			// native-image builds) classifies us. Without this we'd fall through to
@@ -244,8 +317,8 @@ public record Volume(String displayName, String deviceName, Path root, long tota
 			// diskutil / PowerShell even in native builds. MacStorageProbe in turn
 			// uses the BSD device name straight from FileStore, so this works for
 			// both volume mount points and arbitrary subdirectories.
-			Volume v = new Volume(displayName, deviceName, scanRoot, total, usable, used, store.type(),
-					StorageProfile.UNKNOWN, volumeRoot);
+			Volume v = new Volume(displayName, deviceName, scanRoot, total, usable, usage.usedBytes(), store.type(),
+					StorageProfile.UNKNOWN, volumeRoot, usage.reservedBytes());
 			return enrichWithStorageProfiles(List.of(v)).get(0);
 		} catch (Exception e) {
 			Path normalizedFallback = safeNormalize(resolved);

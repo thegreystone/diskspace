@@ -83,6 +83,7 @@ public final class SunburstVisualization implements Visualization {
 	private static final Font HUB_PATH_FONT = Font.font("Segoe UI", 10);
 	private static final Font CENTER_FONT = Font.font("Segoe UI", 13);
 	private static final DirectoryNode SYNTHETIC_FREE_NODE = createSentinel("Free");
+	private static final DirectoryNode SYNTHETIC_RESERVED_NODE = createSentinel("Reserved");
 	private static final DirectoryNode SYNTHETIC_UNACCOUNTED_NODE = createSentinel("Other");
 	private static final Comparator<AnimTrack> FRAME_ORDER = (a, b) -> {
 		int c = Double.compare(b.curDepth, a.curDepth);
@@ -179,6 +180,8 @@ public final class SunburstVisualization implements Visualization {
 		for (AnimTrack tr : animTracks) {
 			if (tr.node == SYNTHETIC_FREE_NODE)
 				tr.color = host.scheme().capacityTrack();
+			else if (tr.node == SYNTHETIC_RESERVED_NODE)
+				tr.color = host.scheme().reservedSpace();
 			else if (tr.node == SYNTHETIC_UNACCOUNTED_NODE)
 				tr.color = host.scheme().surface().brighter();
 			else
@@ -332,7 +335,7 @@ public final class SunburstVisualization implements Visualization {
 			if (r >= s.r1 && r <= s.r2 && angleInSweep(theta, s.startDeg, s.sweepDeg)) {
 				if (s.node != null)
 					return new HitResult.OnNode(s.node);
-				return s.unaccounted ? HitResult.Special.UNACCOUNTED : HitResult.Special.FREE_SPACE;
+				return s.special;
 			}
 		}
 		return HitResult.Special.NONE;
@@ -510,17 +513,18 @@ public final class SunburstVisualization implements Visualization {
 			drawAnnularSector(g, cx, cy, r1, r2, l.startDeg(), l.sweepDeg(), fill);
 			if (ctx.isSelected(node))
 				accents.add(l);
-			sectors.add(new SectorRect(node, (int) l.depth(), l.startDeg(), l.sweepDeg(), r1, r2, false));
+			sectors.add(new SectorRect(node, (int) l.depth(), l.startDeg(), l.sweepDeg(), r1, r2,
+					HitResult.Special.NONE));
 		}
 
-		// "Used" overlay for the scan-root view: the free-space arc (and any unaccounted slice) only render when
-		// we're looking at the scan root, because that's the only context where they make sense — once you drill
-		// into a folder, the chart is about that folder's contents, not the volume's free space.
+		// "Used" overlay for the scan-root view: the free-space / reserved arcs (and any unaccounted slice) only render
+		// when we're looking at the scan root, because that's the only context where they make sense — once you drill
+		// into a folder, the chart is about that folder's contents, not the volume's capacity.
 		Volume target = ctx.target();
 		if (target.volumeRoot() && ctx.viewRoot() == ctx.scanRoot() && target.totalBytes() > 0) {
 			// Same usedSweep contract as computeLayout above: hide-free-space mode forces the data to span 360 so
-			// the free arc (computed later as 360 - usedSweep) collapses to zero and isn't drawn. Unaccounted still
-			// shows up because its sweep is a fraction of usedSweep.
+			// both Reserved and Free collapse to zero and aren't drawn. Unaccounted still shows up because its sweep
+			// is a fraction of usedSweep.
 			double usedFraction = target.usedFraction();
 			double usedSweep = ctx.hideFreeSpace() ? 360.0 : usedFraction * 360.0;
 			double startAngle = 90.0 - usedSweep / 2.0;
@@ -538,17 +542,34 @@ public final class SunburstVisualization implements Visualization {
 					Color unaccountedColor = ctx.hoveringUnaccounted() ? host.scheme().surface().brighter().brighter()
 							: host.scheme().surface().brighter();
 					drawAnnularSector(g, cx, cy, r1, r2, unaccountedStart, unaccountedSweep, unaccountedColor);
-					sectors.add(new SectorRect(null, 1, unaccountedStart, unaccountedSweep, r1, r2, true));
+					sectors.add(new SectorRect(null, 1, unaccountedStart, unaccountedSweep, r1, r2,
+							HitResult.Special.UNACCOUNTED));
 				}
 			}
 
-			double freeSweep = 360.0 - usedSweep;
+			double reservedSweep = 0.0;
+			if (!ctx.hideFreeSpace() && target.reservedBytes() > 0) {
+				reservedSweep = Math.min(360.0 - usedSweep,
+						(target.reservedBytes() / (double) target.totalBytes()) * 360.0);
+				if (reservedSweep > MIN_VISIBLE_SWEEP_DEG) {
+					double reservedStart = startAngle + usedSweep;
+					Color reservedColor = ctx.hoveringReserved() ? host.scheme().reservedSpace().brighter()
+							: host.scheme().reservedSpace();
+					drawAnnularSector(g, cx, cy, r1, r2, reservedStart, reservedSweep, reservedColor);
+					sectors.add(new SectorRect(null, 1, reservedStart, reservedSweep, r1, r2,
+							HitResult.Special.RESERVED));
+				} else {
+					reservedSweep = 0.0;
+				}
+			}
+
+			double freeSweep = Math.max(0.0, 360.0 - usedSweep - reservedSweep);
 			if (freeSweep > MIN_VISIBLE_SWEEP_DEG) {
-				double freeStart = startAngle + usedSweep;
+				double freeStart = startAngle + usedSweep + reservedSweep;
 				Color freeColor = ctx.hoveringFreeSpace() ? host.scheme().capacityTrack().brighter()
 						: host.scheme().capacityTrack();
 				drawAnnularSector(g, cx, cy, r1, r2, freeStart, freeSweep, freeColor);
-				sectors.add(new SectorRect(null, 1, freeStart, freeSweep, r1, r2, false));
+				sectors.add(new SectorRect(null, 1, freeStart, freeSweep, r1, r2, HitResult.Special.FREE_SPACE));
 			}
 		}
 
@@ -600,11 +621,25 @@ public final class SunburstVisualization implements Visualization {
 						new Layout(1, unaccountedStart, unaccountedSweep, host.scheme().surface().brighter()));
 			}
 		}
-		double freeSweep = 360.0 - usedSweep;
+		double reservedSweep = 0.0;
+		if (!ctx.hideFreeSpace() && target.reservedBytes() > 0) {
+			reservedSweep = Math.min(360.0 - usedSweep,
+					(target.reservedBytes() / (double) target.totalBytes()) * 360.0);
+			if (reservedSweep > MIN_VISIBLE_SWEEP_DEG) {
+				if (copy == null)
+					copy = new HashMap<>(base);
+				double reservedStart = startAngle + usedSweep;
+				copy.put(SYNTHETIC_RESERVED_NODE,
+						new Layout(1, reservedStart, reservedSweep, host.scheme().reservedSpace()));
+			} else {
+				reservedSweep = 0.0;
+			}
+		}
+		double freeSweep = Math.max(0.0, 360.0 - usedSweep - reservedSweep);
 		if (freeSweep > MIN_VISIBLE_SWEEP_DEG) {
 			if (copy == null)
 				copy = new HashMap<>(base);
-			double freeStart = startAngle + usedSweep;
+			double freeStart = startAngle + usedSweep + reservedSweep;
 			copy.put(SYNTHETIC_FREE_NODE,
 					new Layout(1, freeStart, freeSweep, host.scheme().capacityTrack()));
 		}
@@ -653,6 +688,8 @@ public final class SunburstVisualization implements Visualization {
 	private Color colorForNode(DirectoryNode n, NodeColorResolver colors) {
 		if (n == SYNTHETIC_FREE_NODE)
 			return host.scheme().capacityTrack();
+		if (n == SYNTHETIC_RESERVED_NODE)
+			return host.scheme().reservedSpace();
 		if (n == SYNTHETIC_UNACCOUNTED_NODE)
 			return host.scheme().surface().brighter();
 		return colors.colorFor(n);
@@ -939,10 +976,12 @@ public final class SunburstVisualization implements Visualization {
 						o.depth, o.startDeg, o.sweepDeg, o.alpha,
 						w.depth(), toStart, w.sweepDeg(), 1.0, color));
 			} else {
-				// Disappearing sector (Free Space on H toggle, or deleted folder/file subtree): collapse to the
-				// topmost disappearing ancestor's midpoint so surviving neighbors close seamlessly over it.
+				// Disappearing sector (Free/Reserved capacity wedge on H toggle, or deleted folder/file subtree):
+				// Free and Reserved close together onto the 6-o'clock (270°) capacity seam so Used expands flush with
+				// zero gap; ordinary deleted nodes collapse to their topmost disappearing ancestor's midpoint.
+				boolean capacityWedge = (n == SYNTHETIC_FREE_NODE || n == SYNTHETIC_RESERVED_NODE);
 				TrackState topDeleted = findTopmostRemovedOld(n, viewRoot, o, oldByKey, newByKey);
-				double collapseAngle = topDeleted.startDeg + topDeleted.sweepDeg * 0.5;
+				double collapseAngle = capacityWedge ? 270.0 : topDeleted.startDeg + topDeleted.sweepDeg * 0.5;
 				Color color = colorForNode(n, colors);
 				tracks.add(new AnimTrack(n,
 						o.depth, o.startDeg, o.sweepDeg, o.alpha,
@@ -956,8 +995,10 @@ public final class SunburstVisualization implements Visualization {
 			DirectoryNode n = entry.getValue().node;
 			Layout w = entry.getValue().layout;
 			Color color = colorForNode(n, colors);
+			boolean capacityWedge = (n == SYNTHETIC_FREE_NODE || n == SYNTHETIC_RESERVED_NODE);
+			double fromStart = capacityWedge ? 270.0 : w.startDeg() + w.sweepDeg() * 0.5;
 			tracks.add(new AnimTrack(n,
-					w.depth(), w.startDeg() + w.sweepDeg() * 0.5, 0.0, 1.0,
+					w.depth(), fromStart, 0.0, 1.0,
 					w.depth(), w.startDeg(), w.sweepDeg(), 1.0, color));
 		}
 		return tracks;
@@ -1182,6 +1223,9 @@ public final class SunburstVisualization implements Visualization {
 		if (ctx.hoveringFreeSpace()) {
 			title = "Free";
 			subtitle = SizeFormat.format(target.usableBytes());
+		} else if (ctx.hoveringReserved()) {
+			title = "Reserved";
+			subtitle = SizeFormat.format(target.reservedBytes());
 		} else if (ctx.hoveringUnaccounted()) {
 			title = "Other";
 			subtitle = SizeFormat.format(
@@ -1244,7 +1288,7 @@ public final class SunburstVisualization implements Visualization {
 		double frac = ctx.hubState().arcFraction();
 		if (frac < 0) {
 			Volume target = ctx.target();
-			long usedBytes = target.totalBytes() - target.usableBytes();
+			long usedBytes = target.usedBytes();
 			if (target.volumeRoot() && usedBytes > 0 && ctx.progressBytes() > 0) {
 				frac = Math.min(1.0, ctx.progressBytes() / (double) usedBytes);
 			}
@@ -1373,11 +1417,12 @@ public final class SunburstVisualization implements Visualization {
 	}
 
 	/**
-	 * Hit-test entry recorded during draw. {@code unaccounted=true} flags the special "Other" arc segment, which has no
-	 * associated node; otherwise {@code node==null} means free-space arc.
+	 * Hit-test entry recorded during draw. For virtual scan-root sectors ({@code node == null}), {@code special}
+	 * identifies the region ({@link HitResult.Special#UNACCOUNTED}, {@link HitResult.Special#RESERVED}, or
+	 * {@link HitResult.Special#FREE_SPACE}).
 	 */
 	private record SectorRect(DirectoryNode node, int depth, double startDeg, double sweepDeg, double r1, double r2,
-	                          boolean unaccounted) {
+	                          HitResult.Special special) {
 	}
 
 	/** Frozen-size snapshot of a node, used so the sort comparator can read primitive {@code long} fields. */

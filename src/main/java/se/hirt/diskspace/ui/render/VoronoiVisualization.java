@@ -520,6 +520,8 @@ public final class VoronoiVisualization implements Visualization {
 					return new HitResult.OnNode(hit.node());
 				if (hit.freeSpace())
 					return HitResult.Special.FREE_SPACE;
+				if (hit.reserved())
+					return HitResult.Special.RESERVED;
 				if (hit.unaccounted())
 					return HitResult.Special.UNACCOUNTED;
 				return HitResult.Special.NONE;
@@ -1504,8 +1506,8 @@ public final class VoronoiVisualization implements Visualization {
 		if (snap.backdrop() != null && snap.backdrop().poly().size() >= 3 && snap.backdrop().sourceHit() != null
 				&& snap.backdrop().fillAlpha() > 0.05 && !snap.outerCells().isEmpty()) {
 			CellHit bh = snap.backdrop().sourceHit();
-			out.add(new CellHit(bh.node(), snap.backdrop().poly(), bh.unaccounted(), bh.freeSpace(), bh.smaller(),
-					List.of()));
+			out.add(new CellHit(bh.node(), snap.backdrop().poly(), bh.unaccounted(), bh.freeSpace(), bh.reserved(),
+					bh.smaller(), List.of()));
 		}
 		for (RenderedCell mc : snap.mainCells()) {
 			if (mc.poly().size() >= 3 && mc.alpha() > 0.05)
@@ -1528,11 +1530,12 @@ public final class VoronoiVisualization implements Visualization {
 		for (RenderedSubCell sub : rc.subCells()) {
 			if (sub.poly().size() >= 3 && sub.alpha() > 0.05) {
 				CellHit sh = sub.sourceHit();
-				subs.add(new CellHit(sh.node(), sub.poly(), sh.unaccounted(), sh.freeSpace(), sh.smaller(), List.of()));
+				subs.add(new CellHit(sh.node(), sub.poly(), sh.unaccounted(), sh.freeSpace(), sh.reserved(),
+						sh.smaller(), List.of()));
 			}
 		}
 		CellHit h = rc.sourceHit();
-		return new CellHit(h.node(), rc.poly(), h.unaccounted(), h.freeSpace(), h.smaller(), subs);
+		return new CellHit(h.node(), rc.poly(), h.unaccounted(), h.freeSpace(), h.reserved(), h.smaller(), subs);
 	}
 
 	// ---- snapshot painting ----------------------------------------------
@@ -1671,7 +1674,9 @@ public final class VoronoiVisualization implements Visualization {
 				TreemapItem item = items.get(i);
 				double cellArea = VoronoiLayout.polygonArea(cells.get(i).polygon());
 				double targetArea = diskArea * weights[i] / totalBytes;
-				String label = item.freeSpace() ? "Free" : item.unaccounted() ? "Unaccounted"
+				String label = item.freeSpace() ? "Free"
+						: item.reserved() ? "Reserved"
+						: item.unaccounted() ? "Unaccounted"
 						: item.smaller() ? "Smaller (" + item.aggregatedChildCount() + " items)"
 								: item.node() != null ? item.node().name() : "?";
 				sb.append(String.format(
@@ -1685,7 +1690,8 @@ public final class VoronoiVisualization implements Visualization {
 			TreemapItem item = items.get(i);
 			List<VoronoiLayout.Pt> poly = cells.get(i).polygon();
 			List<CellHit> subCells = computeSubCells(item.node(), poly);
-			hits.add(new CellHit(item.node(), poly, item.unaccounted(), item.freeSpace(), item.smaller(), subCells));
+			hits.add(new CellHit(item.node(), poly, item.unaccounted(), item.freeSpace(), item.reserved(),
+					item.smaller(), subCells));
 		}
 		return hits;
 	}
@@ -1725,7 +1731,7 @@ public final class VoronoiVisualization implements Visualization {
 		List<CellHit> sub = new ArrayList<>(cells.size());
 		for (int i = 0; i < cells.size(); i++) {
 			TreemapItem item = subItems.get(i);
-			sub.add(new CellHit(item.node(), cells.get(i).polygon(), false, false, item.smaller(), List.of()));
+			sub.add(new CellHit(item.node(), cells.get(i).polygon(), false, false, false, item.smaller(), List.of()));
 		}
 		return sub;
 	}
@@ -1735,6 +1741,8 @@ public final class VoronoiVisualization implements Visualization {
 			return host.scheme().surface();
 		if (hit.freeSpace())
 			return host.scheme().capacityTrack();
+		if (hit.reserved())
+			return host.scheme().reservedSpace();
 		if (hit.unaccounted())
 			return host.scheme().surface().brighter();
 		if (hit.smaller()) {
@@ -1756,6 +1764,8 @@ public final class VoronoiVisualization implements Visualization {
 			return null;
 		if (hit.freeSpace())
 			return "Free";
+		if (hit.reserved())
+			return "Reserved";
 		if (hit.unaccounted())
 			return "Other";
 		if (hit.node() != null)
@@ -1773,9 +1783,13 @@ public final class VoronoiVisualization implements Visualization {
 		Color base = baseColorFor(hit);
 		boolean hovered = (hit.node() != null && hit.node() == ctx.hoverNode())
 				|| (hit.freeSpace() && ctx.hoveringFreeSpace())
+				|| (hit.reserved() && ctx.hoveringReserved())
 				|| (hit.unaccounted() && ctx.hoveringUnaccounted());
-		if (hovered)
-			base = base.deriveColor(0, 1.20, 0.85, 1.0);
+		if (hovered) {
+			base = hit.reserved() && host.scheme().isDark()
+					? base.brighter()
+					: base.deriveColor(0, 1.20, 0.85, 1.0);
+		}
 
 		double alpha = nodeOpacity(hit.node());
 		Color fill = (alpha >= 1.0) ? base : new Color(base.getRed(), base.getGreen(), base.getBlue(), alpha);
@@ -1851,6 +1865,9 @@ public final class VoronoiVisualization implements Visualization {
 		} else if (ctx.hoveringFreeSpace()) {
 			name = "Free";
 			bytes = ctx.target().usableBytes();
+		} else if (ctx.hoveringReserved()) {
+			name = "Reserved";
+			bytes = ctx.target().reservedBytes();
 		} else if (ctx.hoveringUnaccounted()) {
 			name = "Other";
 			DirectoryNode scanRoot = ctx.scanRoot();
@@ -1895,7 +1912,10 @@ public final class VoronoiVisualization implements Visualization {
 			if (!ctx.hideFreeSpace()) {
 				long free = Math.max(0L, ctx.target().usableBytes());
 				if (free > 0)
-					items.add(new TreemapItem(null, free, false, true));
+					items.add(new TreemapItem(null, free, false, true, false, false, 0));
+				long reserved = Math.max(0L, ctx.target().reservedBytes());
+				if (reserved > 0)
+					items.add(new TreemapItem(null, reserved, false, false, true, false, 0));
 			}
 		}
 		return items;
@@ -2302,6 +2322,7 @@ public final class VoronoiVisualization implements Visualization {
 
 		enum SpecialKey implements CellKey {
 			FREE,
+			RESERVED,
 			UNACCOUNTED,
 			SMALLER
 		}
@@ -2312,6 +2333,8 @@ public final class VoronoiVisualization implements Visualization {
 			return null;
 		if (hit.freeSpace())
 			return CellKey.SpecialKey.FREE;
+		if (hit.reserved())
+			return CellKey.SpecialKey.RESERVED;
 		if (hit.unaccounted())
 			return CellKey.SpecialKey.UNACCOUNTED;
 		if (hit.smaller())
@@ -2652,23 +2675,23 @@ public final class VoronoiVisualization implements Visualization {
 	// ---- value types ----------------------------------------------------
 
 	private record CellHit(DirectoryNode node, List<VoronoiLayout.Pt> polygon, boolean unaccounted, boolean freeSpace,
-	                       boolean smaller, List<CellHit> subCells) {
-		/** Convenience constructor for the historical 5-arg shape; defaults {@code smaller} to {@code false}. */
+	                       boolean reserved, boolean smaller, List<CellHit> subCells) {
+		/** Convenience constructor for the historical 5-arg shape; defaults {@code reserved}/{@code smaller} to false. */
 		CellHit(
 				DirectoryNode node, List<VoronoiLayout.Pt> polygon, boolean unaccounted, boolean freeSpace,
 				List<CellHit> subCells) {
-			this(node, polygon, unaccounted, freeSpace, false, subCells);
+			this(node, polygon, unaccounted, freeSpace, false, false, subCells);
 		}
 	}
 
-	record TreemapItem(DirectoryNode node, long bytes, boolean unaccounted, boolean freeSpace, boolean smaller,
-	                   int aggregatedChildCount) {
+	record TreemapItem(DirectoryNode node, long bytes, boolean unaccounted, boolean freeSpace, boolean reserved,
+	                   boolean smaller, int aggregatedChildCount) {
 		/**
-		 * Convenience constructor for the historical 4-arg shape; defaults {@code smaller} and the aggregate count to
-		 * zero.
+		 * Convenience constructor for the historical 4-arg shape; defaults {@code reserved}, {@code smaller}, and the
+		 * aggregate count to false/zero.
 		 */
 		TreemapItem(DirectoryNode node, long bytes, boolean unaccounted, boolean freeSpace) {
-			this(node, bytes, unaccounted, freeSpace, false, 0);
+			this(node, bytes, unaccounted, freeSpace, false, false, 0);
 		}
 	}
 
@@ -2688,13 +2711,13 @@ public final class VoronoiVisualization implements Visualization {
 		items.sort((a, b) -> Long.compare(b.bytes(), a.bytes()));
 		List<TreemapItem> kept = new ArrayList<>(maxSites);
 		for (TreemapItem item : items) {
-			if (item.freeSpace() || item.unaccounted())
+			if (item.freeSpace() || item.reserved() || item.unaccounted())
 				kept.add(item);
 		}
 		long aggregatedBytes = 0;
 		int aggregatedCount = 0;
 		for (TreemapItem item : items) {
-			if (item.freeSpace() || item.unaccounted())
+			if (item.freeSpace() || item.reserved() || item.unaccounted())
 				continue;
 			if (kept.size() < maxSites - 1) {
 				kept.add(item);
@@ -2706,7 +2729,7 @@ public final class VoronoiVisualization implements Visualization {
 			}
 		}
 		if (aggregatedBytes > 0 && aggregatedCount > 0)
-			kept.add(new TreemapItem(null, aggregatedBytes, false, false, true, aggregatedCount));
+			kept.add(new TreemapItem(null, aggregatedBytes, false, false, false, true, aggregatedCount));
 		return kept;
 	}
 }

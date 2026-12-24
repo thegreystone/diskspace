@@ -226,6 +226,7 @@ public final class DiskView {
 	private boolean dismissedMenuOnPress;
 	private boolean hoveringHub;
 	private boolean hoveringFreeSpace;
+	private boolean hoveringReserved;
 	private boolean hoveringUnaccounted;
 	/**
 	 * Per-tab toggle bound to {@code H}: when true, visualisations omit the free-space arc / cell and let scanned data
@@ -458,6 +459,7 @@ public final class DiskView {
 			hoverNode = null;
 			hoveringHub = false;
 			hoveringFreeSpace = false;
+			hoveringReserved = false;
 			hoveringUnaccounted = false;
 			redraw();
 		});
@@ -469,9 +471,9 @@ public final class DiskView {
 		// Right-click on a sector / cell offers the same Open / Copy / Stage actions as the table
 		// and breadcrumb, plus view-level actions (Help, Re-scan, …) so mouse-only users can reach
 		// them without memorizing keyboard shortcuts. Path actions are conditional on hovering a
-		// real sector — over the hub / free-space / unaccounted regions only the view actions show.
+		// real sector — over the hub / free-space / reserved / unaccounted regions only the view actions show.
 		pathContextMenu.install(canvas, e -> {
-			if (hoveringHub || hoveringFreeSpace || hoveringUnaccounted)
+			if (hoveringHub || hoveringFreeSpace || hoveringReserved || hoveringUnaccounted)
 				return null;
 			return targetFor(hoverNode);
 		}, true);
@@ -793,10 +795,10 @@ public final class DiskView {
 		Scanner s = state.scanner;
 		Scanner.HubState hub = s != null ? s.hubState() : Scanner.HubState.DEFAULT;
 		DirectoryNode highlighted = hoverNode;
-		if (highlighted == null && !hoveringHub && !hoveringFreeSpace && !hoveringUnaccounted)
+		if (highlighted == null && !hoveringHub && !hoveringFreeSpace && !hoveringReserved && !hoveringUnaccounted)
 			highlighted = contentsPane.hoveredNode();
 		return new RenderContext(scanRoot, viewRoot, state.hiddenNode, highlighted, hoveringHub,
-				hoveringFreeSpace, hoveringUnaccounted, hideFreeSpace, displayVolume, scanning,
+				hoveringFreeSpace, hoveringReserved, hoveringUnaccounted, hideFreeSpace, displayVolume, scanning,
 				p.files(), p.bytes(), p.path(), hub,
 				scanning ? List.of() : contentsPane.fileLoader().sectorsFor(viewRoot),
 				contentsPane.selectedNodes(), state.partial, contentsPane.fileLoader().isLoading());
@@ -1174,6 +1176,7 @@ public final class DiskView {
 		hoverNode = null;
 		hoveringHub = false;
 		hoveringFreeSpace = false;
+		hoveringReserved = false;
 		hoveringUnaccounted = false;
 
 		refreshTable();
@@ -1246,6 +1249,7 @@ public final class DiskView {
 		hoverNode = null;
 		hoveringHub = false;
 		hoveringFreeSpace = false;
+		hoveringReserved = false;
 		hoveringUnaccounted = false;
 		forwardStack.clear();
 		setScanning(true);
@@ -1275,6 +1279,9 @@ public final class DiskView {
 		sb.append(String.format("Scan complete: %s%n", volume.displayName()));
 		sb.append(String.format("  Volume total : %s%n", humanSize(volume.totalBytes())));
 		sb.append(String.format("  OS used      : %s%n", humanSize(volume.usedBytes())));
+		if (volume.reservedBytes() > 0) {
+			sb.append(String.format("  OS reserved  : %s%n", humanSize(volume.reservedBytes())));
+		}
 		sb.append(String.format("  OS free      : %s%n", humanSize(volume.usableBytes())));
 		sb.append(String.format("  Scanned      : %s  (%d files)%n", humanSize(root.totalBytes()),
 				root.totalFileCount()));
@@ -1717,6 +1724,7 @@ public final class DiskView {
 			hoverNode = null;
 			hoveringHub = false;
 			hoveringFreeSpace = false;
+			hoveringReserved = false;
 			hoveringUnaccounted = false;
 			refreshTable();
 			rebuildBreadcrumb();
@@ -1736,6 +1744,7 @@ public final class DiskView {
 		hoverNode = null;
 		hoveringHub = false;
 		hoveringFreeSpace = false;
+		hoveringReserved = false;
 		hoveringUnaccounted = false;
 		refreshTable();
 		rebuildBreadcrumb();
@@ -1791,6 +1800,7 @@ public final class DiskView {
 		hoverNode = null;
 		hoveringHub = false;
 		hoveringFreeSpace = false;
+		hoveringReserved = false;
 		hoveringUnaccounted = false;
 		// Reclaim focus so subsequent keypresses route through this view's handler.
 		root.requestFocus();
@@ -1798,8 +1808,8 @@ public final class DiskView {
 	}
 
 	/**
-	 * Flip the {@link #hideFreeSpace} toggle. Clears any free-space hover state (there's nothing to hover when the arc
-	 * / cell isn't drawn) and triggers a redraw so the layout re-flows immediately.
+	 * Flip the {@link #hideFreeSpace} toggle. Clears any free-space / reserved hover state (there's nothing to hover
+	 * when those arcs / cells aren't drawn) and triggers a redraw so the layout re-flows immediately.
 	 */
 	private void toggleHideFreeSpace() {
 		if (!target.volumeRoot())
@@ -1810,21 +1820,27 @@ public final class DiskView {
 			RenderContext before = buildRenderContext(activeScanState);
 			Map<DirectoryNode, SunburstVisualization.Layout> oldL = sunburst.computeLayout(viewRoot, w, h, before);
 			hideFreeSpace = !hideFreeSpace;
-			if (hideFreeSpace)
+			if (hideFreeSpace) {
 				hoveringFreeSpace = false;
+				hoveringReserved = false;
+			}
 			RenderContext after = buildRenderContext(activeScanState);
 			Map<DirectoryNode, SunburstVisualization.Layout> newL = sunburst.computeLayout(viewRoot, w, h, after);
 			sunburst.beginAnimation(viewRoot, viewRoot, oldL, newL, before, after);
 		} else if (currentVisualization == voronoi) {
 			voronoi.prepareLayoutTransition();
 			hideFreeSpace = !hideFreeSpace;
-			if (hideFreeSpace)
+			if (hideFreeSpace) {
 				hoveringFreeSpace = false;
+				hoveringReserved = false;
+			}
 		} else {
 			currentVisualization.layoutWillChange();
 			hideFreeSpace = !hideFreeSpace;
-			if (hideFreeSpace)
+			if (hideFreeSpace) {
 				hoveringFreeSpace = false;
+				hoveringReserved = false;
+			}
 		}
 		root.requestFocus();
 		redrawWith("hide-free-space-change");
@@ -2034,12 +2050,14 @@ public final class DiskView {
 
 		boolean wasHub = hoveringHub;
 		boolean wasFree = hoveringFreeSpace;
+		boolean wasReserved = hoveringReserved;
 		boolean wasUnaccounted = hoveringUnaccounted;
 		DirectoryNode wasNode = hoverNode;
 
 		hoveringHub = false;
 		hoverNode = null;
 		hoveringFreeSpace = false;
+		hoveringReserved = false;
 		hoveringUnaccounted = false;
 
 		HitResult hit = currentVisualization.hitTest(mx, my);
@@ -2049,11 +2067,13 @@ public final class DiskView {
 			hoveringHub = true;
 		} else if (hit == HitResult.Special.FREE_SPACE) {
 			hoveringFreeSpace = true;
+		} else if (hit == HitResult.Special.RESERVED) {
+			hoveringReserved = true;
 		} else if (hit == HitResult.Special.UNACCOUNTED) {
 			hoveringUnaccounted = true;
 		}
 
-		if (wasHub != hoveringHub || wasFree != hoveringFreeSpace
+		if (wasHub != hoveringHub || wasFree != hoveringFreeSpace || wasReserved != hoveringReserved
 				|| wasUnaccounted != hoveringUnaccounted || wasNode != hoverNode) {
 			redraw();
 		}

@@ -42,7 +42,8 @@ public sealed interface HitResult permits HitResult.OnNode, HitResult.Special {
 
 	/**
 	 * Cursor is over one of the non-node regions a visualisation may paint: the central hub (sunburst only), the
-	 * free-space arc / cell, the unaccounted overlay, or nothing at all.
+	 * free-space arc / cell, the filesystem-reserved slice / cell (e.g. Linux ext4 root-reserved blocks), the
+	 * unaccounted overlay, or nothing at all.
 	 */
-	enum Special implements HitResult {HUB, FREE_SPACE, UNACCOUNTED, NONE}
+	enum Special implements HitResult {HUB, FREE_SPACE, RESERVED, UNACCOUNTED, NONE}
 }

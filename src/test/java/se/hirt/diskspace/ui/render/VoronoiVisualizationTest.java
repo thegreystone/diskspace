@@ -59,6 +59,24 @@ class VoronoiVisualizationTest {
 		}
 	}
 
+	@Test
+	void wideFileViewPreservesReservedSiteAlongsideFreeAndUnaccounted() {
+		List<TreemapItem> items = new ArrayList<>();
+		for (int i = 0; i < 200; i++)
+			items.add(file("file" + i, 10_000_000L));
+		items.add(new TreemapItem(null, 3_000_000L, true, false, false, false, 0));
+		items.add(new TreemapItem(null, 5_000_000L, false, true, false, false, 0));
+		items.add(new TreemapItem(null, 4_000_000L, false, false, true, false, 0));
+
+		var sites = VoronoiVisualization.aggregateSmaller(items, 128);
+		assertEquals(128, sites.size());
+		assertEquals(1, sites.stream().filter(TreemapItem::unaccounted).count());
+		assertEquals(1, sites.stream().filter(TreemapItem::freeSpace).count());
+		assertEquals(1, sites.stream().filter(TreemapItem::reserved).count());
+		assertEquals(1, sites.stream().filter(TreemapItem::smaller).count());
+		assertEquals(2_012_000_000L, sites.stream().mapToLong(TreemapItem::bytes).sum());
+	}
+
 	private static TreemapItem file(String name, long bytes) {
 		DirectoryNode node = new DirectoryNode(null, name, null);
 		node.markFileSector();

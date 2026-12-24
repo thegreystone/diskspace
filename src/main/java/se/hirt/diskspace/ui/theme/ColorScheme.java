@@ -54,10 +54,10 @@ import javafx.scene.paint.Color;
  * same ordering and you'll get the same visual semantics.
  */
 public record ColorScheme(String id, String displayName, String description, Mode mode, Color background, Color surface,
-                          Color textPrimary, Color textMuted, Color accent, Color capacityTrack, Color capacityFillLow,
-                          Color capacityFillMid, Color capacityFillHigh, Color rowHover, Color rowAltStrong,
-                          Color rowAltWeak, Color overlayScrim, Color largeFileSector, Color smallerFilesSector,
-                          Color hiddenSector, String stylesheet) {
+                          Color textPrimary, Color textMuted, Color accent, Color capacityTrack, Color reservedSpace,
+                          Color capacityFillLow, Color capacityFillMid, Color capacityFillHigh, Color rowHover,
+                          Color rowAltStrong, Color rowAltWeak, Color overlayScrim, Color largeFileSector,
+                          Color smallerFilesSector, Color hiddenSector, String stylesheet) {
 
 	/**
 	 * Whether a scheme sits on a fundamentally dark or light background. Drives binary-branching decisions where a
@@ -70,17 +70,18 @@ public record ColorScheme(String id, String displayName, String description, Mod
 	public static final ColorScheme DARK = new ColorScheme("dark", "Dark",
 			"High-contrast dark palette tuned for OLED and dim rooms.", Mode.DARK, Color.web("#000000"),
 			Color.web("#121214"), Color.web("#EDEDED"), Color.web("#7A7A82"), Color.web("#7AD3D9"),
-			Color.web("#1F1F23"), Color.web("#5BC9A7"), Color.web("#E0B650"), Color.web("#D9594E"),
-			Color.rgb(255, 255, 255, 0.12), Color.rgb(255, 255, 255, 0.075), Color.rgb(255, 255, 255, 0.045),
-			Color.rgb(0, 0, 0, 0.55), Color.web("#C8CDD4"), Color.web("#3D4148"), Color.web("#484C54"),
-			"/se/hirt/diskspace/ui/theme/dark.css");
+			Color.web("#1F1F23"), Color.web("#2D3036"), Color.web("#5BC9A7"), Color.web("#E0B650"),
+			Color.web("#D9594E"), Color.rgb(255, 255, 255, 0.12), Color.rgb(255, 255, 255, 0.075),
+			Color.rgb(255, 255, 255, 0.045), Color.rgb(0, 0, 0, 0.55), Color.web("#C8CDD4"), Color.web("#3D4148"),
+			Color.web("#484C54"), "/se/hirt/diskspace/ui/theme/dark.css");
 
 	public static final ColorScheme LIGHT = new ColorScheme("light", "Light",
 			"Bright palette for daylight and shared screens.", Mode.LIGHT, Color.web("#FFFFFF"), Color.web("#F4F4F5"),
 			Color.web("#1A1A1A"), Color.web("#5C5C66"), Color.web("#1F8E96"), Color.web("#E5E5E8"),
-			Color.web("#3FA585"), Color.web("#C99030"), Color.web("#C0382E"), Color.rgb(0, 0, 0, 0.10),
-			Color.rgb(0, 0, 0, 0.06), Color.rgb(0, 0, 0, 0.03), Color.rgb(0, 0, 0, 0.35), Color.web("#2A2F36"),
-			Color.web("#B8BCC2"), Color.web("#A0A4AA"), "/se/hirt/diskspace/ui/theme/light.css");
+			Color.web("#D2D4DA"), Color.web("#3FA585"), Color.web("#C99030"), Color.web("#C0382E"),
+			Color.rgb(0, 0, 0, 0.10), Color.rgb(0, 0, 0, 0.06), Color.rgb(0, 0, 0, 0.03), Color.rgb(0, 0, 0, 0.35),
+			Color.web("#2A2F36"), Color.web("#B8BCC2"), Color.web("#A0A4AA"),
+			"/se/hirt/diskspace/ui/theme/light.css");
 
 	/** Convenience for the common "am I dark?" branch. Equivalent to {@code mode() == Mode.DARK}. */
 	public boolean isDark() {

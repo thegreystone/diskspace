@@ -896,7 +896,7 @@ public final class PickerView {
 	 */
 	private static final int TOOLTIP_WRAP_WIDTH = 50;
 
-	private static String buildVolumeTooltip(Volume v) {
+	static String buildVolumeTooltip(Volume v) {
 		StringBuilder sb = new StringBuilder();
 		sb.append(v.displayName()).append('\n');
 		sb.append(v.root()).append("\n\n");
@@ -913,21 +913,29 @@ public final class PickerView {
 
 		long total = v.totalBytes();
 		long used = v.usedBytes();
+		long reserved = v.reservedBytes();
 		long free = v.usableBytes();
 		if (total > 0) {
 			sb.append('\n');
 			String usedStr = humanSize(used);
+			String reservedStr = reserved > 0 ? humanSize(reserved) : "";
 			String freeStr = humanSize(free);
 			String totalStr = humanSize(total);
-			// Right-align all three sizes to the widest so digit columns line up regardless
+			// Right-align all sizes to the widest so digit columns line up regardless
 			// of unit length (e.g. "543 GB" vs "1.86 TB").
-			int sizeWidth = Math.max(usedStr.length(), Math.max(freeStr.length(), totalStr.length()));
+			int labelWidth = reserved > 0 ? 8 : 5;
+			int sizeWidth = Math.max(Math.max(usedStr.length(), reservedStr.length()),
+					Math.max(freeStr.length(), totalStr.length()));
 			double usedPct = used * 100.0 / total;
 			double freePct = free * 100.0 / total;
-			String sizeFmt = "%-5s : %" + sizeWidth + "s  (%3.0f%%)%n";
+			String sizeFmt = "%-" + labelWidth + "s : %" + sizeWidth + "s  (%3.0f%%)%n";
 			sb.append(String.format(sizeFmt, "Used", usedStr, usedPct));
+			if (reserved > 0) {
+				double reservedPct = reserved * 100.0 / total;
+				sb.append(String.format(sizeFmt, "Reserved", reservedStr, reservedPct));
+			}
 			sb.append(String.format(sizeFmt, "Free", freeStr, freePct));
-			sb.append(String.format("%-5s : %" + sizeWidth + "s%n", "Total", totalStr));
+			sb.append(String.format("%-" + labelWidth + "s : %" + sizeWidth + "s%n", "Total", totalStr));
 		}
 
 		return sb.toString();

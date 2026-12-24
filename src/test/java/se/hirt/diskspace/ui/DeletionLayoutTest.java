@@ -1657,6 +1657,142 @@ class DeletionLayoutTest {
 	}
 
 	@Test
+	void reservedSpaceRendersHitTestsHoversAndAnimatesHideToggleAcrossAllVisualizations() throws Exception {
+		DirectoryNode child = root.addChild("data", root.path().resolve("data"));
+		child.addFile(200);
+		child.markDone();
+		root.markDone();
+
+		// 200 used (100% scanned), 200 reserved (20%), 600 free (60%) -> total 1000.
+		Volume ext4Vol = new Volume("/", "/dev/nvme0n1p2", root.path(),
+				1000L, 600L, 200L, "ext4", StorageProfile.SSD, true, 200L);
+		RenderContext showCtx = new RenderContext(root, root, null, null, false, false, false, false, false, ext4Vol,
+				false, 0, 0, "", Scanner.HubState.DEFAULT, List.of(), Set.of(), false, false);
+		RenderContext hoverReservedCtx = new RenderContext(root, root, null, null, false, false, true, false, false,
+				ext4Vol, false, 0, 0, "", Scanner.HubState.DEFAULT, List.of(), Set.of(), false, false);
+		RenderContext hideCtx = new RenderContext(root, root, null, null, false, false, false, false, true, ext4Vol,
+				false, 0, 0, "", Scanner.HubState.DEFAULT, List.of(), Set.of(), false, false);
+
+		Color reservedColor = ColorScheme.DARK.reservedSpace();
+		int reservedRgb = ((int) Math.round(reservedColor.getRed() * 255) << 16)
+				| ((int) Math.round(reservedColor.getGreen() * 255) << 8)
+				| (int) Math.round(reservedColor.getBlue() * 255);
+		Color freeColor = ColorScheme.DARK.capacityTrack();
+		int freeRgb = ((int) Math.round(freeColor.getRed() * 255) << 16)
+				| ((int) Math.round(freeColor.getGreen() * 255) << 8)
+				| (int) Math.round(freeColor.getBlue() * 255);
+		Color bg = ColorScheme.DARK.background();
+		int bgRgb = ((int) Math.round(bg.getRed() * 255) << 16)
+				| ((int) Math.round(bg.getGreen() * 255) << 8)
+				| (int) Math.round(bg.getBlue() * 255);
+
+		onFxThread(() -> {
+			List<Visualization> charts = List.of(
+					new SunburstVisualization(),
+					new HeatmapVisualization(),
+					new VoronoiVisualization());
+			for (Visualization chart : charts) {
+				chart.attach(host);
+				try {
+					int[] shown = chartPixels(chart, showCtx);
+					long shownReservedPx = Arrays.stream(shown).filter(p -> (p & 0xffffff) == reservedRgb).count();
+					long shownFreePx = Arrays.stream(shown).filter(p -> (p & 0xffffff) == freeRgb).count();
+					assertTrue(shownReservedPx > 500,
+							chart.getClass().getSimpleName() + " must paint Reserved pixels: " + shownReservedPx);
+					assertTrue(shownFreePx > 500,
+							chart.getClass().getSimpleName() + " must paint Free pixels: " + shownFreePx);
+
+					// Scan a coarse grid to verify HitResult.Special.RESERVED and FREE_SPACE are reachable.
+					boolean foundReservedHit = false;
+					boolean foundFreeHit = false;
+					for (int y = 40; y < 540; y += 12) {
+						for (int x = 10; x < 540; x += 12) {
+							HitResult hit = chart.hitTest(x, y);
+							if (hit == HitResult.Special.RESERVED)
+								foundReservedHit = true;
+							else if (hit == HitResult.Special.FREE_SPACE)
+								foundFreeHit = true;
+						}
+					}
+					assertTrue(foundReservedHit,
+							chart.getClass().getSimpleName() + " hitTest must return HitResult.Special.RESERVED");
+					assertTrue(foundFreeHit,
+							chart.getClass().getSimpleName() + " hitTest must return HitResult.Special.FREE_SPACE");
+
+					// Hovering Reserved must visibly change the rendered frame (tint + hub/overlay text).
+					int[] hovered = chartPixels(chart, hoverReservedCtx);
+					assertFalse(Arrays.equals(shown, hovered),
+							chart.getClass().getSimpleName() + " hoveringReserved must visibly update pixels");
+
+					// Pressing H (hideFreeSpace = true) must hide BOTH Free and Reserved.
+					int[] hidden = chartPixels(chart, hideCtx);
+					long hiddenReservedPx = Arrays.stream(hidden).filter(p -> (p & 0xffffff) == reservedRgb).count();
+					long hiddenFreePx = Arrays.stream(hidden).filter(p -> (p & 0xffffff) == freeRgb).count();
+					assertEquals(0, hiddenReservedPx,
+							chart.getClass().getSimpleName() + " must hide Reserved when hideFreeSpace=true");
+					assertEquals(0, hiddenFreePx,
+							chart.getClass().getSimpleName() + " must hide Free when hideFreeSpace=true");
+
+					for (int y = 40; y < 540; y += 12) {
+						for (int x = 10; x < 540; x += 12) {
+							HitResult hit = chart.hitTest(x, y);
+							assertFalse(hit == HitResult.Special.RESERVED || hit == HitResult.Special.FREE_SPACE,
+									chart.getClass().getSimpleName()
+											+ " must not hit Reserved/Free when hideFreeSpace=true, got " + hit);
+						}
+					}
+				} finally {
+					chart.shutdown();
+				}
+			}
+
+			// Verify mid-animation H-toggle in Sunburst keeps Ring 1 (r = 92) 100% gap-free around all 360° as
+			// Reserved and Free fold together onto the 270° seam, and Voronoi animates Reserved + Free smoothly.
+			AtomicLong clock = new AtomicLong(12_000_000_000L);
+			var sb = new SunburstVisualization(clock::get);
+			sb.attach(host);
+			var v = new VoronoiVisualization(clock::get);
+			v.attach(host);
+			Color surfaceColor = ColorScheme.DARK.surface();
+			int dataRgb = ((int) Math.round(surfaceColor.getRed() * 255) << 16)
+					| ((int) Math.round(surfaceColor.getGreen() * 255) << 8)
+					| (int) Math.round(surfaceColor.getBlue() * 255);
+			try {
+				var oldL = sb.computeLayout(root, 540, 540, showCtx);
+				var newL = sb.computeLayout(root, 540, 540, hideCtx);
+				sb.beginAnimation(root, root, oldL, newL, showCtx, hideCtx);
+				int[] vBefore = chartPixels(v, showCtx);
+				long dataBefore = Arrays.stream(vBefore).filter(p -> (p & 0xffffff) == dataRgb).count();
+				v.prepareLayoutTransition();
+				int[] vAtZero = chartPixels(v, hideCtx);
+				assertTrue(Arrays.stream(vAtZero).filter(p -> (p & 0xffffff) == reservedRgb).count() > 500,
+						"Voronoi Reserved cell must still be at its initial polygon at t=0 of H toggle");
+
+				clock.addAndGet(90_000_000L);
+				int[] sbMid = chartPixels(sb, hideCtx);
+				for (int deg = 0; deg < 360; deg += 15) {
+					double rad = Math.toRadians(deg);
+					int sx = (int) Math.round(270.0 + 92.0 * Math.cos(rad));
+					int sy = (int) Math.round(270.0 - 92.0 * Math.sin(rad));
+					assertNotEquals(bgRgb, sbMid[sy * 540 + sx] & 0xffffff,
+							"Sunburst Ring 1 must have no background hole at " + deg + "° during H toggle");
+				}
+				int[] vMid = chartPixels(v, hideCtx);
+				long dataMid = Arrays.stream(vMid).filter(p -> (p & 0xffffff) == dataRgb).count();
+				v.refreshAnimationColors();
+				assertTrue(v.isAnimating());
+				assertTrue(dataMid > dataBefore + 5_000 && dataMid < 150_000,
+						"Voronoi data cell must expand smoothly across Reserved + Free on H toggle: "
+								+ dataBefore + " -> " + dataMid);
+			} finally {
+				sb.shutdown();
+				v.shutdown();
+			}
+			return null;
+		});
+	}
+
+	@Test
 	void removingAVolumeChildInvalidatesVoronoiEvenAtConstantTotalSize() throws Exception {
 		onFxThread(() -> {
 			var canvas = new Canvas(600, 600);

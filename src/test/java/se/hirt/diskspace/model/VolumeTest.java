@@ -333,6 +333,106 @@ class VolumeTest {
 	}
 
 	@Test
+	void spaceAccountingSeparatesLinuxExt4ReservedBlocksFromUsedSpace() {
+		// Real ext4 statvfs numbers from a 1.97 TB drive with 5% root-reserved blocks:
+		long total = 1_966_736_678_912L;
+		long unallocated = 1_852_921_438_208L;
+		long usable = 1_752_941_187_072L;
+
+		Volume.SpaceUsage ext4 = Volume.computeSpaceUsage(total, usable, unallocated, -1L, true);
+		assertEquals(113_815_240_704L, ext4.usedBytes());
+		assertEquals(99_980_251_136L, ext4.reservedBytes());
+		assertEquals(total, ext4.usedBytes() + ext4.reservedBytes() + usable);
+
+		// Non-reserved volume (unallocated == usable, e.g. XFS/Btrfs/NTFS):
+		Volume.SpaceUsage plain = Volume.computeSpaceUsage(1_000_000L, 600_000L, 600_000L, -1L, true);
+		assertEquals(400_000L, plain.usedBytes());
+		assertEquals(0L, plain.reservedBytes());
+
+		// macOS APFS volume where df Used takes precedence:
+		Volume.SpaceUsage mac = Volume.computeSpaceUsage(total, usable, unallocated, 250_000_000_000L, true);
+		assertEquals(250_000_000_000L, mac.usedBytes());
+		assertEquals(0L, mac.reservedBytes());
+
+		// Subfolder never exposes volume-level reservedBytes:
+		Volume.SpaceUsage sub = Volume.computeSpaceUsage(total, usable, unallocated, -1L, false);
+		assertEquals(113_815_240_704L, sub.usedBytes());
+		assertEquals(0L, sub.reservedBytes());
+
+		// Quota-scoped volume where unallocated exceeds quota total (e.g. 10 GB user quota, 4 GB remaining, 500 GB
+		// physical disk free): must report 6 GB used and 0 reserved rather than collapsing used to 0.
+		long gb = 1_000_000_000L;
+		Volume.SpaceUsage quotaOver = Volume.computeSpaceUsage(10 * gb, 4 * gb, 500 * gb, -1L, true);
+		assertEquals(6 * gb, quotaOver.usedBytes());
+		assertEquals(0L, quotaOver.reservedBytes());
+
+		// Windows GetDiskFreeSpaceExW quota volume even when physical free (7 GB) happens to sit below quota total
+		// (10 GB): Windows never attributes quota headroom to Unix root-reserved blocks.
+		Volume.SpaceUsage winQuota = Volume.computeSpaceUsage(10 * gb, 4 * gb, 7 * gb, -1L, true, true);
+		assertEquals(6 * gb, winQuota.usedBytes());
+		assertEquals(0L, winQuota.reservedBytes());
+	}
+
+	@Test
+	void safeUnallocatedSpaceClampsAndFallsBackOnError() {
+		assertEquals(500L, Volume.safeUnallocatedSpace(syntheticStore("ok", 1000L, 400L, 500L), 1000L, 400L, false));
+		assertEquals(400L, Volume.safeUnallocatedSpace(syntheticStore("win", 1000L, 400L, 500L), 1000L, 400L, true));
+		assertEquals(400L, Volume.safeUnallocatedSpace(syntheticStore("over", 1000L, 400L, 1500L), 1000L, 400L, false));
+		assertEquals(400L, Volume.safeUnallocatedSpace(syntheticStore("under", 1000L, 400L, 100L), 1000L, 400L, false));
+		assertEquals(400L, Volume.safeUnallocatedSpace(syntheticStore("neg", 1000L, 400L, -5L), 1000L, 400L, false));
+
+		FileStore throwingStore = new FileStore() {
+			@Override
+			public String name() { return "err"; }
+			@Override
+			public String type() { return "ext4"; }
+			@Override
+			public boolean isReadOnly() { return false; }
+			@Override
+			public long getTotalSpace() { return 1000L; }
+			@Override
+			public long getUsableSpace() { return 400L; }
+			@Override
+			public long getUnallocatedSpace() throws IOException { throw new IOException("boom"); }
+			@Override
+			public boolean supportsFileAttributeView(Class<? extends FileAttributeView> type) { return false; }
+			@Override
+			public boolean supportsFileAttributeView(String name) { return false; }
+			@Override
+			public <V extends FileStoreAttributeView> V getFileStoreAttributeView(Class<V> type) { return null; }
+			@Override
+			public Object getAttribute(String attribute) { throw new UnsupportedOperationException(attribute); }
+		};
+		assertEquals(400L, Volume.safeUnallocatedSpace(throwingStore, 1000L, 400L));
+	}
+
+	@Test
+	void withStorageProfilePreservesReservedBytesAndCompatConstructorsDefaultToZero() {
+		Volume withReserved = new Volume("/", "/dev/nvme0n1p2", Path.of("/"),
+				1000L, 700L, 250L, "ext4", StorageProfile.UNKNOWN, true, 50L);
+		Volume enriched = withReserved.withStorageProfile(StorageProfile.SSD);
+		assertEquals(50L, enriched.reservedBytes());
+		assertEquals(StorageProfile.SSD, enriched.storageProfile());
+
+		Volume compat8 = new Volume("/", "/dev/sda1", Path.of("/"), 1000L, 700L, 300L, "xfs", StorageProfile.SSD);
+		assertEquals(0L, compat8.reservedBytes());
+		assertTrue(compat8.volumeRoot());
+
+		Volume compat9 = new Volume("sub", "/dev/sda1", Path.of("/tmp"), 1000L, 700L, 300L, "xfs", StorageProfile.SSD, false);
+		assertEquals(0L, compat9.reservedBytes());
+		assertFalse(compat9.volumeRoot());
+	}
+
+	@Test
+	@EnabledOnOs(OS.LINUX)
+	void linuxRootVolumeSatisfiesTotalInvariant() {
+		Volume root = Volume.from(Path.of("/"));
+		assertTrue(root.volumeRoot());
+		assertTrue(root.reservedBytes() >= 0L);
+		assertEquals(root.totalBytes(), root.usedBytes() + root.reservedBytes() + root.usableBytes());
+	}
+
+	@Test
 	void refreshSpaceNoOpsForSubfolderAndRefreshesVolumeRoot() {
 		Path bogus = Path.of("nonexistent-subfolder");
 		Volume sub = new Volume("sub", "dev", bogus, 100L, 50L, 50L, "test", StorageProfile.SSD, false);
@@ -346,6 +446,10 @@ class VolumeTest {
 	}
 
 	private static FileStore syntheticStore(String name) {
+		return syntheticStore(name, 1_000_000L, 500_000L, 500_000L);
+	}
+
+	private static FileStore syntheticStore(String name, long total, long usable, long unallocated) {
 		return new FileStore() {
 			@Override
 			public String name() {
@@ -364,17 +468,17 @@ class VolumeTest {
 
 			@Override
 			public long getTotalSpace() {
-				return 1_000_000L;
+				return total;
 			}
 
 			@Override
 			public long getUsableSpace() {
-				return 500_000L;
+				return usable;
 			}
 
 			@Override
 			public long getUnallocatedSpace() {
-				return 500_000L;
+				return unallocated;
 			}
 
 			@Override

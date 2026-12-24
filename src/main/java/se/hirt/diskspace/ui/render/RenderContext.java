@@ -54,13 +54,15 @@ import java.util.Set;
  * 		cursor is over the centre hub
  * @param hoveringFreeSpace
  * 		cursor is over the free-space arc / cell
+ * @param hoveringReserved
+ * 		cursor is over the filesystem-reserved arc / cell (e.g. Linux ext4 root-reserved blocks)
  * @param hoveringUnaccounted
  * 		cursor is over the "Unaccounted" arc / cell
  * @param hideFreeSpace
- * 		when {@code true}, visualisations must omit the free-space arc / cell entirely and let scanned data fill the full
- * 		canvas. Bound to {@code H} in {@code DiskView}; per-tab state, in-session only. Hover state for free space is
- * 		meaningless in this mode (there's nothing to hover) and is naturally suppressed because the hit-test region doesn't
- * 		exist.
+ * 		when {@code true}, visualisations must omit the free-space and reserved arcs / cells entirely and let scanned
+ * 		data fill the full canvas. Bound to {@code H} in {@code DiskView}; per-tab state, in-session only. Hover state
+ * 		for free and reserved space is meaningless in this mode (there's nothing to hover) and is naturally suppressed
+ * 		because the hit-test regions don't exist.
  * @param target
  * 		the {@link Volume} being visualised — used for capacity figures
  * @param scanning
@@ -85,13 +87,25 @@ import java.util.Set;
  */
 public record RenderContext(DirectoryNode scanRoot, DirectoryNode viewRoot, DirectoryNode hiddenNode,
                             DirectoryNode hoverNode, boolean hoveringHub, boolean hoveringFreeSpace,
-                            boolean hoveringUnaccounted, boolean hideFreeSpace, Volume target, boolean scanning,
-                            long progressFiles, long progressBytes, String progressPath, Scanner.HubState hubState,
-                            List<DirectoryNode> fileSectors, Set<DirectoryNode> selectedNodes, boolean partial,
-                            boolean filesLoading) {
+                            boolean hoveringReserved, boolean hoveringUnaccounted, boolean hideFreeSpace, Volume target,
+                            boolean scanning, long progressFiles, long progressBytes, String progressPath,
+                            Scanner.HubState hubState, List<DirectoryNode> fileSectors, Set<DirectoryNode> selectedNodes,
+                            boolean partial, boolean filesLoading) {
 	public RenderContext {
 		fileSectors = List.copyOf(fileSectors);
 		selectedNodes = Set.copyOf(selectedNodes);
+	}
+
+	/** Backward-compatible 18-arg constructor defaulting {@code hoveringReserved} to {@code false}. */
+	public RenderContext(DirectoryNode scanRoot, DirectoryNode viewRoot, DirectoryNode hiddenNode,
+	                     DirectoryNode hoverNode, boolean hoveringHub, boolean hoveringFreeSpace,
+	                     boolean hoveringUnaccounted, boolean hideFreeSpace, Volume target, boolean scanning,
+	                     long progressFiles, long progressBytes, String progressPath, Scanner.HubState hubState,
+	                     List<DirectoryNode> fileSectors, Set<DirectoryNode> selectedNodes, boolean partial,
+	                     boolean filesLoading) {
+		this(scanRoot, viewRoot, hiddenNode, hoverNode, hoveringHub, hoveringFreeSpace, false, hoveringUnaccounted,
+				hideFreeSpace, target, scanning, progressFiles, progressBytes, progressPath, hubState, fileSectors,
+				selectedNodes, partial, filesLoading);
 	}
 
 	public boolean isSelected(DirectoryNode node) {

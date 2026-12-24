@@ -192,6 +192,8 @@ public final class HeatmapVisualization implements Visualization {
 		for (AnimTrack tr : animTracks) {
 			if (tr.freeSpace)
 				tr.color = host.scheme().capacityTrack();
+			else if (tr.reserved)
+				tr.color = host.scheme().reservedSpace();
 			else if (tr.unaccounted)
 				tr.color = host.scheme().surface().brighter();
 			else if (tr.node != null)
@@ -294,6 +296,8 @@ public final class HeatmapVisualization implements Visualization {
 					return new HitResult.OnNode(r.node());
 				if (r.unaccounted())
 					return HitResult.Special.UNACCOUNTED;
+				if (r.reserved())
+					return HitResult.Special.RESERVED;
 				if (r.freeSpace())
 					return HitResult.Special.FREE_SPACE;
 				return HitResult.Special.NONE;
@@ -327,7 +331,7 @@ public final class HeatmapVisualization implements Visualization {
 			double x = lerp(tr.sx, tr.ex, e);
 			double y = lerp(tr.sy, tr.ey, e);
 			double lblAlpha = clamp01(lerp(tr.sLabelAlpha, tr.eLabelAlpha, e));
-			out.add(new LayoutCell(tr.node, x, y, w, h, tr.color, tr.bytes, tr.unaccounted, tr.freeSpace,
+			out.add(new LayoutCell(tr.node, x, y, w, h, tr.color, tr.bytes, tr.unaccounted, tr.freeSpace, tr.reserved,
 					clamp01(alpha), lblAlpha));
 		}
 		return out;
@@ -629,8 +633,9 @@ public final class HeatmapVisualization implements Visualization {
 			Object key = cellKey(oldCell);
 			if (newByKey.containsKey(key))
 				continue;
-			if (oldCell.freeSpace()) {
-				// Slide the right-pinned free-space strip smoothly off the right edge in lockstep with the treemap.
+			if (oldCell.freeSpace() || oldCell.reserved()) {
+				// Slide the right-pinned capacity column (Free + Reserved) smoothly off the right edge in lockstep
+				// with the treemap.
 				topOutgoing.add(new AnimTrack(key, oldCell, true,
 						oldCell.x(), oldCell.y(), oldCell.w(), oldCell.h(),
 						canvasW, oldCell.y(), 0.0, oldCell.h(),
@@ -667,7 +672,7 @@ public final class HeatmapVisualization implements Visualization {
 				if (newCell.node() != null) {
 					emitMappedFadeOut(tracks, culledByAncestor.get(newCell.node()), rectOf(oldCell), rectOf(newCell));
 				}
-			} else if (newCell.freeSpace()) {
+			} else if (newCell.freeSpace() || newCell.reserved()) {
 				tracks.add(new AnimTrack(key, newCell, false,
 						canvasW, newCell.y(), 0.0, newCell.h(),
 						newCell.x(), newCell.y(), newCell.w(), newCell.h(),
@@ -796,7 +801,7 @@ public final class HeatmapVisualization implements Visualization {
 				// Replaced cell (e.g. scan-time "Smaller files" replaced by individual file sectors): fade out gently.
 				AnimTrack fading = new AnimTrack(tr.key,
 						new LayoutCell(tr.node, curX, curY, curW, curH, tr.color, tr.bytes, tr.unaccounted,
-								tr.freeSpace, curAlpha, curLbl),
+								tr.freeSpace, tr.reserved, curAlpha, curLbl),
 						true, curX, curY, curW, curH, curX, curY, curW, curH, curAlpha, 0.0, curLbl, 0.0);
 				retargeted.add(fading);
 			}
@@ -979,6 +984,7 @@ public final class HeatmapVisualization implements Visualization {
 		double effLabelAlpha = alpha * labelAlpha;
 		if (effLabelAlpha > 0.02 && w >= ANIM_LABEL_DRAW_MIN_W && h >= ANIM_LABEL_DRAW_MIN_H) {
 			String name = tr.freeSpace ? "Free"
+					: tr.reserved ? "Reserved"
 					: tr.unaccounted ? "Other" : tr.node != null ? tr.node.name() : null;
 			if (name != null) {
 				long bytes = tr.node != null ? tr.node.totalBytes() : tr.bytes;
@@ -1004,6 +1010,8 @@ public final class HeatmapVisualization implements Visualization {
 		}
 		if (c.freeSpace())
 			return "FREE";
+		if (c.reserved())
+			return "RESERVED";
 		return "UNACCOUNTED";
 	}
 
@@ -1052,19 +1060,32 @@ public final class HeatmapVisualization implements Visualization {
 		List<LayoutCell> out = new ArrayList<>();
 
 		TreemapItem freeItem = null;
-		for (int i = 0; i < items.size(); i++) {
+		TreemapItem reservedItem = null;
+		for (int i = items.size() - 1; i >= 0; i--) {
 			if (items.get(i).freeSpace()) {
 				freeItem = items.remove(i);
-				break;
+			} else if (items.get(i).reserved()) {
+				reservedItem = items.remove(i);
 			}
 		}
-		if (freeItem != null && freeItem.bytes() > 0) {
-			double freeArea = freeItem.bytes() * scale;
-			double freeW = Math.min(availW, freeArea / availH);
-			if (freeW >= 1) {
-				double freeX = x + availW - freeW;
-				collectCell(freeItem, freeX, y, freeW, availH, 0, out, ctx, probeNode, probeOut);
-				availW -= freeW;
+		long freeBytes = freeItem != null ? Math.max(0L, freeItem.bytes()) : 0L;
+		long reservedBytes = reservedItem != null ? Math.max(0L, reservedItem.bytes()) : 0L;
+		long capBytes = freeBytes + reservedBytes;
+		if (capBytes > 0) {
+			double stripW = Math.min(availW, (capBytes * scale) / availH);
+			if (stripW >= 1) {
+				double stripX = x + availW - stripW;
+				if (freeBytes > 0 && reservedBytes > 0) {
+					double freeH = availH * (freeBytes / (double) capBytes);
+					collectCell(freeItem, stripX, y, stripW, freeH, 0, out, ctx, probeNode, probeOut);
+					collectCell(reservedItem, stripX, y + freeH, stripW, availH - freeH, 0, out, ctx, probeNode,
+							probeOut);
+				} else if (freeBytes > 0) {
+					collectCell(freeItem, stripX, y, stripW, availH, 0, out, ctx, probeNode, probeOut);
+				} else {
+					collectCell(reservedItem, stripX, y, stripW, availH, 0, out, ctx, probeNode, probeOut);
+				}
+				availW -= stripW;
 			}
 		}
 		if (availW >= 4 && !items.isEmpty()) {
@@ -1148,7 +1169,7 @@ public final class HeatmapVisualization implements Visualization {
 			return;
 		double lblAlpha = hasLabelAtSize(w, h) ? 1.0 : 0.0;
 		out.add(new LayoutCell(item.node(), x, y, w, h, item.color(), item.bytes(), item.unaccounted(),
-				item.freeSpace(), 1.0, lblAlpha));
+				item.freeSpace(), item.reserved(), 1.0, lblAlpha));
 
 		if (item.node() == null || item.node().isFileSector() || item.node().children().isEmpty())
 			return;
@@ -1171,7 +1192,7 @@ public final class HeatmapVisualization implements Visualization {
 			long b = k.totalBytes();
 			if (b <= 0)
 				continue;
-			childItems.add(new TreemapItem(k, b, host.colors().colorFor(k), false, false));
+			childItems.add(new TreemapItem(k, b, host.colors().colorFor(k), false, false, false));
 			childTotal += b;
 		}
 		if (childTotal > 0 && !childItems.isEmpty()) {
@@ -1187,7 +1208,7 @@ public final class HeatmapVisualization implements Visualization {
 		for (RectHit r : rects) {
 			double lblAlpha = hasLabelAtSize(r.w(), r.h()) ? 1.0 : 0.0;
 			out.add(new LayoutCell(r.node(), r.x(), r.y(), r.w(), r.h(), colorForRect(r), r.bytes(), r.unaccounted(),
-					r.freeSpace(), 1.0, lblAlpha));
+					r.freeSpace(), r.reserved(), 1.0, lblAlpha));
 		}
 		return out;
 	}
@@ -1195,6 +1216,8 @@ public final class HeatmapVisualization implements Visualization {
 	private Color colorForRect(RectHit r) {
 		if (r.freeSpace())
 			return host.scheme().capacityTrack();
+		if (r.reserved())
+			return host.scheme().reservedSpace();
 		if (r.unaccounted())
 			return host.scheme().surface().brighter();
 		if (r.node() != null)
@@ -1226,23 +1249,34 @@ public final class HeatmapVisualization implements Visualization {
 
 		double scale = (availW * availH) / (double) totalBytes;
 
-		// Free space is pinned to a fixed strip on the right so it doesn't shuffle with the squarified layout —
-		// visual convention from capacity bars, and otherwise reads as buggy when the largest item lands on the
-		// left.
+		// Free and Reserved are stacked vertically inside a fixed capacity strip on the right so they stay wide
+		// enough to display readable labels and never shuffle with the squarified used-data layout.
 		TreemapItem freeItem = null;
-		for (int i = 0; i < items.size(); i++) {
+		TreemapItem reservedItem = null;
+		for (int i = items.size() - 1; i >= 0; i--) {
 			if (items.get(i).freeSpace()) {
 				freeItem = items.remove(i);
-				break;
+			} else if (items.get(i).reserved()) {
+				reservedItem = items.remove(i);
 			}
 		}
-		if (freeItem != null && freeItem.bytes() > 0) {
-			double freeArea = freeItem.bytes() * scale;
-			double freeW = Math.min(availW, freeArea / availH);
-			if (freeW >= 1) {
-				double freeX = x + availW - freeW;
-				drawTreemapCell(g, freeItem, freeX, y, freeW, availH, 0, ctx);
-				availW -= freeW;
+		long freeBytes = freeItem != null ? Math.max(0L, freeItem.bytes()) : 0L;
+		long reservedBytes = reservedItem != null ? Math.max(0L, reservedItem.bytes()) : 0L;
+		long capBytes = freeBytes + reservedBytes;
+		if (capBytes > 0) {
+			double stripW = Math.min(availW, (capBytes * scale) / availH);
+			if (stripW >= 1) {
+				double stripX = x + availW - stripW;
+				if (freeBytes > 0 && reservedBytes > 0) {
+					double freeH = availH * (freeBytes / (double) capBytes);
+					drawTreemapCell(g, freeItem, stripX, y, stripW, freeH, 0, ctx);
+					drawTreemapCell(g, reservedItem, stripX, y + freeH, stripW, availH - freeH, 0, ctx);
+				} else if (freeBytes > 0) {
+					drawTreemapCell(g, freeItem, stripX, y, stripW, availH, 0, ctx);
+				} else {
+					drawTreemapCell(g, reservedItem, stripX, y, stripW, availH, 0, ctx);
+				}
+				availW -= stripW;
 			}
 		}
 
@@ -1266,21 +1300,24 @@ public final class HeatmapVisualization implements Visualization {
 		NodeColorResolver colors = host.colors();
 		List<TreemapItem> items = new ArrayList<>();
 		for (DirectoryNode child : ctx.childrenOf(viewRoot)) {
-			items.add(new TreemapItem(child, child.totalBytes(), colors.colorFor(child), false, false));
+			items.add(new TreemapItem(child, child.totalBytes(), colors.colorFor(child), false, false, false));
 		}
 		Volume target = ctx.target();
 		if (target.volumeRoot() && viewRoot == ctx.scanRoot() && target.totalBytes() > 0) {
 			long unaccounted = Math.max(0L, target.usedBytes() - viewRoot.totalBytes());
 			if (unaccounted > 0) {
-				items.add(new TreemapItem(null, unaccounted, host.scheme().surface().brighter(), true, false));
+				items.add(new TreemapItem(null, unaccounted, host.scheme().surface().brighter(), true, false, false));
 			}
-			// Skip the free-space cell when hide-free-space (H) is on. The remaining items keep their normal
-			// squarified layout; with no freeItem to pull out, drawHeatmap's right-strip pinning is a no-op and
-			// the data fills the full canvas width.
+			// Skip the free-space and reserved cells when hide-free-space (H) is on. The remaining items keep their
+			// normal squarified layout; with no right-column capacity strip, the data fills the full canvas width.
 			if (!ctx.hideFreeSpace()) {
 				long free = Math.max(0L, target.usableBytes());
 				if (free > 0) {
-					items.add(new TreemapItem(null, free, host.scheme().capacityTrack(), false, true));
+					items.add(new TreemapItem(null, free, host.scheme().capacityTrack(), false, true, false));
+				}
+				long reserved = Math.max(0L, target.reservedBytes());
+				if (reserved > 0) {
+					items.add(new TreemapItem(null, reserved, host.scheme().reservedSpace(), false, false, true));
 				}
 			}
 		}
@@ -1418,6 +1455,9 @@ public final class HeatmapVisualization implements Visualization {
 		} else if (item.freeSpace() && ctx.hoveringFreeSpace()) {
 			base = host.scheme().capacityTrack().brighter();
 			hovered = true;
+		} else if (item.reserved() && ctx.hoveringReserved()) {
+			base = host.scheme().reservedSpace().brighter();
+			hovered = true;
 		} else if (item.unaccounted() && ctx.hoveringUnaccounted()) {
 			base = host.scheme().surface().brighter().brighter();
 			hovered = true;
@@ -1442,7 +1482,8 @@ public final class HeatmapVisualization implements Visualization {
 			g.strokeRect(x + 0.5, y + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
 		}
 
-		rects.add(new RectHit(item.node(), x, y, w, h, item.bytes(), item.unaccounted(), item.freeSpace()));
+		rects.add(new RectHit(item.node(), x, y, w, h, item.bytes(), item.unaccounted(), item.freeSpace(),
+				item.reserved()));
 
 		boolean recursable = item.node() != null && !item.node().isFileSector() && !item.node().children().isEmpty();
 		double childX = x + HEATMAP_INNER_PAD;
@@ -1450,7 +1491,8 @@ public final class HeatmapVisualization implements Visualization {
 		double childW = w - 2 * HEATMAP_INNER_PAD;
 		double childH = h - 2 * HEATMAP_INNER_PAD;
 
-		if (w >= HEATMAP_LABEL_MIN_W && h >= HEATMAP_LABEL_MIN_H && (item.node() != null || item.freeSpace() || item.unaccounted())) {
+		if (w >= HEATMAP_LABEL_MIN_W && h >= HEATMAP_LABEL_MIN_H
+				&& (item.node() != null || item.freeSpace() || item.reserved() || item.unaccounted())) {
 			String name;
 			long bytes;
 			if (item.node() != null) {
@@ -1459,6 +1501,9 @@ public final class HeatmapVisualization implements Visualization {
 			} else if (item.freeSpace()) {
 				name = "Free";
 				bytes = ctx.target().usableBytes();
+			} else if (item.reserved()) {
+				name = "Reserved";
+				bytes = ctx.target().reservedBytes();
 			} else {
 				name = "Other";
 				bytes = item.bytes();
@@ -1483,7 +1528,7 @@ public final class HeatmapVisualization implements Visualization {
 				long b = k.totalBytes();
 				if (b <= 0)
 					continue;
-				childItems.add(new TreemapItem(k, b, colors.colorFor(k), false, false));
+				childItems.add(new TreemapItem(k, b, colors.colorFor(k), false, false, false));
 				childTotal += b;
 			}
 			if (childTotal > 0 && !childItems.isEmpty()) {
@@ -1525,6 +1570,9 @@ public final class HeatmapVisualization implements Visualization {
 		} else if (ctx.hoveringFreeSpace()) {
 			name = "Free";
 			bytes = ctx.target().usableBytes();
+		} else if (ctx.hoveringReserved()) {
+			name = "Reserved";
+			bytes = ctx.target().reservedBytes();
 		} else if (ctx.hoveringUnaccounted()) {
 			name = "Other";
 			DirectoryNode scanRoot = ctx.scanRoot();
@@ -1599,22 +1647,25 @@ public final class HeatmapVisualization implements Visualization {
 	 * entry at scan root.
 	 */
 	private record RectHit(DirectoryNode node, double x, double y, double w, double h, long bytes, boolean unaccounted,
-	                       boolean freeSpace) {
+	                       boolean freeSpace, boolean reserved) {
 		boolean contains(double mx, double my) {
 			return mx >= x && mx <= x + w && my >= y && my <= y + h;
 		}
 	}
 
 	/**
-	 * Heatmap item — a directory child or a virtual entry (free / unaccounted) used while building the squarified
-	 * layout. {@code bytes} drives the layout area; {@code color} is the resolved fill before alpha/hover modulation.
+	 * Heatmap item — a directory child or a virtual entry (free / reserved / unaccounted) used while building the
+	 * squarified layout. {@code bytes} drives the layout area; {@code color} is the resolved fill before alpha/hover
+	 * modulation.
 	 */
-	private record TreemapItem(DirectoryNode node, long bytes, Color color, boolean unaccounted, boolean freeSpace) {
+	private record TreemapItem(DirectoryNode node, long bytes, Color color, boolean unaccounted, boolean freeSpace,
+	                           boolean reserved) {
 	}
 
 	/** A cell captured across any visible depth for animation — its rectangle, color, opacity, label visibility, and identity. */
 	private record LayoutCell(DirectoryNode node, double x, double y, double w, double h, Color color, long bytes,
-	                          boolean unaccounted, boolean freeSpace, double alpha, double labelAlpha) {
+	                          boolean unaccounted, boolean freeSpace, boolean reserved, double alpha,
+	                          double labelAlpha) {
 	}
 
 	private static final class AnimTrack {
@@ -1624,6 +1675,7 @@ public final class HeatmapVisualization implements Visualization {
 		long bytes;
 		final boolean unaccounted;
 		final boolean freeSpace;
+		final boolean reserved;
 		final boolean outgoing;
 		double sx, sy, sw, sh;
 		double ex, ey, ew, eh;
@@ -1642,6 +1694,7 @@ public final class HeatmapVisualization implements Visualization {
 			this.bytes = cell.bytes();
 			this.unaccounted = cell.unaccounted();
 			this.freeSpace = cell.freeSpace();
+			this.reserved = cell.reserved();
 			this.outgoing = outgoing;
 			this.sx = sx;
 			this.sy = sy;
