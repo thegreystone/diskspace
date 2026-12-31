@@ -7,14 +7,36 @@
 [![GraalVM Native](https://img.shields.io/badge/GraalVM-native--image-orange)](https://www.graalvm.org/)
 [![License: BSD-3](https://img.shields.io/badge/License-BSD--3-green)](https://opensource.org/licenses/BSD-3-Clause)
 
-A cross-platform disk space visualizer that shows where your space went, with three complementary views: a **sunburst**
-(hierarchical radial layout, good for spotting depth-imbalanced subtrees and proportional weight at a glance), a
-**squarified-treemap heatmap** (good for finding the largest individual cells across the whole tree), and a
-**weighted Voronoi treemap** (organic polygonal cells with two hierarchy levels visible at once — good for spotting
-dominant subtrees without depth bias). Press `V` to cycle.
+DiskSpace shows you which files and folders take up the most space on Windows, macOS, and Linux.
+Scan a drive or folder and start exploring as soon as the first results appear.
 
-![DiskSpace sunburst view, drilled into Program Files](docs/screenshots/diskspace.png)
-![DiskSpace sunburst view, light mode](docs/screenshots/diskspace-light.png)
+Press `V` to cycle through three views of the same folder.
+
+- **Sunburst** — Follow a wide slice outward, ring by ring, to see which subfolders account for its size.
+- **Heatmap** — Find the largest files and folders by comparing the nested rectangles in a squarified treemap.
+- **Weighted Voronoi treemap** — See two levels at a time. Each folder fills a polygon sized by disk usage,
+  with smaller polygons inside showing how its contents divide up that space.
+
+![Sunburst and folder sizes on Windows, light mode](docs/screenshots/diskspace-sunburst-windows.png)
+![Squarified treemap on Mac, dark mode ](docs/screenshots/diskspace-treemap-mac.png)
+![Voronoi on Linux, dark mode ](docs/screenshots/diskspace-voronoi-linux.png)
+
+Hover for details, click a folder to zoom in, or press `↑` to go up a level. Smooth transitions help you
+keep track of your place in all three views. You can even switch views as the totals update.
+
+Found what you were looking for? If the **Stop Scan** button is visible, click it or press `S` to stop early
+and keep exploring the partial results.
+
+## Native scanning
+
+DiskSpace's native scanners read file metadata in batches to measure how much space files occupy on disk.
+
+- **[Windows](docs/DOCUMENTATION.md#windows-notes)** — Run as Administrator to scan a whole local NTFS volume
+  through its Master File Table (MFT). This accounts for compression and sparse files.
+- **[macOS](docs/DOCUMENTATION.md#mac-notes)** — On APFS, DiskSpace counts blocks shared by cloned files only
+  once, even when several copies appear in different folders.
+- **[Linux](docs/DOCUMENTATION.md#linux-notes)** — On local filesystems, DiskSpace counts allocated blocks.
+  A 100 GB sparse virtual disk image with 12 GB allocated shows up as 12 GB.
 
 ## Quick Start
 
