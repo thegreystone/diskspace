@@ -55,9 +55,41 @@ public interface ColoringMode {
 
 	/**
 	 * One- or two-sentence explanation of what this mode colours and why — surfaced in the Preferences dialog under the
-	 * picker so users can choose without having to test each one. Plain text; no markup.
+	 * picker and in the in-view mode pill tooltip so users can choose without having to test each one. Plain text; no
+	 * markup.
 	 */
 	String description();
+
+	/**
+	 * Optional compact colour-key legend (plain text, newline-separated) appended to the in-view coloring-mode pill
+	 * tooltip so semantic modes can explain what their hues represent. Defaults to {@code null} (no extra legend).
+	 */
+	default String legend() {
+		return null;
+	}
+
+	/**
+	 * Formats the full tooltip text for the in-view coloring-mode pill, combining {@link #displayName()}, an optional
+	 * live {@code badgeSummary} (such as aggregate reclaimable bytes), the {@code (C)} shortcut hint,
+	 * {@link #description()}, and any {@link #legend()}.
+	 */
+	default String tooltipText(String badgeSummary) {
+		StringBuilder sb = new StringBuilder();
+		sb.append(displayName());
+		if (badgeSummary != null && !badgeSummary.isBlank()) {
+			sb.append(" \u00b7 ").append(badgeSummary.strip());
+		}
+		sb.append("  (Press C to cycle)");
+		String desc = description();
+		if (desc != null && !desc.isBlank()) {
+			sb.append("\n\n").append(desc.strip());
+		}
+		String leg = legend();
+		if (leg != null && !leg.isBlank()) {
+			sb.append("\n\n").append(leg.strip());
+		}
+		return sb.toString();
+	}
 
 	/**
 	 * Build a resolver for one {@code DiskView}'s lifetime. The returned resolver owns its own caches and lifecycle

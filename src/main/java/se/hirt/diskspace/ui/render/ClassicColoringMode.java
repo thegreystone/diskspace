@@ -56,6 +56,14 @@ public final class ClassicColoringMode implements ColoringMode {
 	}
 
 	@Override
+	public String legend() {
+		return "Color key:\n"
+				+ "\u2022 Top-level folders: distinct 12-hue palette\n"
+				+ "\u2022 Subfolders: inherited family hue, lighter toward the rim\n"
+				+ "\u2022 Files: neutral grey";
+	}
+
+	@Override
 	public NodeColorResolver createResolver(ColorScheme scheme, ToIntFunction<DirectoryNode> rankOf) {
 		return new NodeColorResolverImpl(scheme, rankOf);
 	}

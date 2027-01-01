@@ -61,6 +61,14 @@ public final class BlackAndWhiteColoringMode implements ColoringMode {
 	}
 
 	@Override
+	public String legend() {
+		return "Color key:\n"
+				+ "\u2022 Folders: grayscale by depth\n"
+				+ "\u2022 Large files (\u2265 1 GB): bright red\n"
+				+ "\u2022 Smaller files rollup: orange";
+	}
+
+	@Override
 	public NodeColorResolver createResolver(ColorScheme scheme, ToIntFunction<DirectoryNode> rankOf) {
 		return new Resolver(scheme);
 	}

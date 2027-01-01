@@ -150,7 +150,9 @@ Coloring is pluggable. Two modes ship in-tree today:
 - **Black & White** — folders are pure grayscale (darker with depth); single large files glow bright red and the
   *Smaller files* aggregate is orange. Useful for spotting heavy hitters without colour cues from siblings.
 
-Press `C` to cycle the current tab's mode in-session, or set the persistent default in Preferences.
+Click the mode pill in the top-right corner of any disk view to pick a mode directly (hover it for a colour-key legend),
+press `C` (or choose **Cycle Coloring Mode** from the right-click menu) to cycle the current tab's mode in-session, or
+set the persistent default in Preferences.
 
 More modes will land over time. If you'd like to contribute one — or have an idea — see
 [DEVGUIDE § Adding a coloring mode](DEVGUIDE.md#adding-a-coloring-mode) for the recipe.

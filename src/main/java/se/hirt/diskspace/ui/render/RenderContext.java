@@ -133,6 +133,15 @@ public record RenderContext(DirectoryNode scanRoot, DirectoryNode viewRoot, Dire
 		return "—".equals(share) ? size : size + " · " + share;
 	}
 
+	/** Formats hover detail text for {@code node}, appending {@code reason} when supplied by a semantic coloring mode. */
+	public String hoverDetail(DirectoryNode node, String reason) {
+		String detail = sizeWithShare(node);
+		if (reason != null && !reason.isBlank()) {
+			return detail + "  \u00b7  " + reason.strip();
+		}
+		return detail;
+	}
+
 	/** Replace the scan's file sectors only in the defensive snapshot used for this frame. */
 	public List<DirectoryNode> childrenOf(DirectoryNode parent) {
 		List<DirectoryNode> children = parent.children();

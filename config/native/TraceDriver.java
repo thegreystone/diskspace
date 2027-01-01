@@ -235,6 +235,26 @@ public final class TraceDriver {
 			});
 			settle(400);
 
+			step("disk view coloring mode pill popup", () -> {
+				for (Node n : visibleNodes()) {
+					if (n instanceof Button b && b.getText() != null && b.getText().endsWith("\u25be")) {
+						b.fire();
+						return;
+					}
+				}
+				throw new IllegalStateException("Coloring mode pill button did not appear");
+			});
+			settle(300);
+			step("dismiss coloring mode pill popup", () -> {
+				for (Node n : visibleNodes()) {
+					if (n instanceof Button b && b.getText() != null && b.getText().endsWith("\u25be")) {
+						b.fire();
+						return;
+					}
+				}
+			});
+			settle(200);
+
 			step("table select, stage delete, and cancel staging", () -> {
 				TableView<?> table = find(TableView.class);
 				if (!table.getItems().isEmpty()) {
