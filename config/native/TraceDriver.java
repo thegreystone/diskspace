@@ -235,14 +235,11 @@ public final class TraceDriver {
 			});
 			settle(400);
 
-			step("disk view coloring mode pill popup", () -> {
-				for (Node n : visibleNodes()) {
-					if (n instanceof Button b && b.getText() != null && b.getText().endsWith("\u25be")) {
-						b.fire();
-						return;
-					}
-				}
-				throw new IllegalStateException("Coloring mode pill button did not appear");
+			step("disk view coloring mode pill popup (Shift+C)", () -> {
+				Scene scene = primaryScene();
+				EventTarget target = scene.getFocusOwner() != null ? scene.getFocusOwner() : scene.getRoot();
+				Event.fireEvent(target, new KeyEvent(KeyEvent.KEY_PRESSED, "C", KeyCode.C.getName(),
+						KeyCode.C, true, false, false, false));
 			});
 			settle(300);
 			step("dismiss coloring mode pill popup", () -> {

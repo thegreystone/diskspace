@@ -57,14 +57,16 @@ public final class BlackAndWhiteColoringMode implements ColoringMode {
 
 	@Override
 	public String description() {
-		return "Folders are pure grayscale (darker deeper in the tree). Single large files glow bright red and " + "the \"Smaller files\" aggregate is orange, so the things that actually consume disk space " + "pop against an otherwise neutral background.";
+		return "Folders are pure grayscale (darker deeper in the tree). Individually displayed files glow bright red "
+				+ "and the \"Smaller files\" aggregate is orange, so the files that actually consume disk space "
+				+ "pop against an otherwise neutral background.";
 	}
 
 	@Override
 	public String legend() {
 		return "Color key:\n"
 				+ "\u2022 Folders: grayscale by depth\n"
-				+ "\u2022 Large files (\u2265 1 GB): bright red\n"
+				+ "\u2022 Individually displayed files: bright red\n"
 				+ "\u2022 Smaller files rollup: orange";
 	}
 

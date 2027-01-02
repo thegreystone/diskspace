@@ -116,6 +116,7 @@ a window may not see mapped network drive letters. Pass those folders on the com
 | `U`       | Toggle size units between decimal (GB, default) and binary (GiB).                                  |
 | `V`       | Cycle visualization: sunburst (default) → heatmap (squarified treemap) → Voronoi (weighted).       |
 | `C`       | Cycle coloring mode (Classic, Black & White, …).                                                   |
+| `Shift`+`C` | (disk view only) Open the coloring-mode picker and inspect the active color key.                 |
 | `T`       | Toggle theme between dark and light.                                                               |
 | `A`       | Show / hide the About overlay.                                                                     |
 | `L`       | Show / hide the license overlay.                                                                   |

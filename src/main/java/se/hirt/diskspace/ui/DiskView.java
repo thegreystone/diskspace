@@ -35,6 +35,7 @@ import javafx.animation.Timeline;
 import javafx.application.Platform;
 import javafx.collections.ListChangeListener;
 import javafx.collections.ObservableList;
+import javafx.geometry.Bounds;
 import javafx.geometry.Insets;
 import javafx.geometry.Orientation;
 import javafx.geometry.Pos;
@@ -48,7 +49,9 @@ import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
 import javafx.scene.control.ContextMenu;
 import javafx.scene.control.Label;
+import javafx.scene.control.MenuItem;
 import javafx.scene.control.RadioMenuItem;
+import javafx.scene.control.SeparatorMenuItem;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.ToggleGroup;
 import javafx.scene.control.Tooltip;
@@ -56,6 +59,7 @@ import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.input.MouseButton;
 import javafx.scene.input.MouseEvent;
+import javafx.scene.input.ScrollEvent;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Pane;
@@ -207,14 +211,6 @@ public final class DiskView {
 	private final ContextMenu coloringModeMenu = new ContextMenu();
 	private ColoringMode cachedPillMode;
 	private String cachedPillSummary;
-	private boolean coloringMenuClosedExplicitly;
-	private boolean suppressNextPillAction;
-	private long lastColoringMenuAutoHideNanos;
-	/**
-	 * Same-event detection window for {@code PopupWindow} auto-hide firing microseconds ahead of {@link #root}'s
-	 * {@code MOUSE_PRESSED} filter during a single OS mouse-down dispatch.
-	 */
-	private static final long AUTO_HIDE_EVENT_WINDOW_NANOS = 35_000_000L;
 	/**
 	 * Opacity pulse on {@link #strategyBadge} while scanning — ramps 1.0 → 0.5 → 1.0 every ~1.2 s, autoreverse,
 	 * indefinite. Played on scan start, stopped on completion / error / cancel; opacity is reset to 1.0 before hiding
@@ -564,11 +560,15 @@ public final class DiskView {
 		coloringModeTooltip.setMaxWidth(340);
 		coloringModeTooltip.setWrapText(true);
 		coloringModePill.setTooltip(coloringModeTooltip);
-		coloringModeMenu.setOnHidden(e -> {
-			if (!coloringMenuClosedExplicitly) {
-				lastColoringMenuAutoHideNanos = System.nanoTime();
+		coloringModeMenu.getScene().addEventFilter(KeyEvent.KEY_PRESSED, e -> {
+			if (e.getCode() == KeyCode.ESCAPE || isOpenColoringPicker(e)) {
+				coloringModeMenu.hide();
+				e.consume();
+			} else if (e.getCode() == KeyCode.C && !e.isShiftDown() && !e.isShortcutDown() && !e.isAltDown()) {
+				emitUserAction("C", "cycle-coloring");
+				cycleColoringMode();
+				e.consume();
 			}
-			coloringMenuClosedExplicitly = false;
 		});
 		coloringModePill.setOnAction(e -> toggleColoringModeMenu());
 		coloringModePill.hoverProperty().addListener((o, was, is) -> restyleColoringModePill());
@@ -708,42 +708,47 @@ public final class DiskView {
 		root.addEventHandler(KeyEvent.KEY_PRESSED, this::dispatchTopLevelKey);
 		// TableView otherwise consumes Select All before the view can defer it for pending files.
 		contentsPane.table().addEventFilter(KeyEvent.KEY_PRESSED, e -> {
-			if (isSelectAll(e))
+			if (isSelectAll(e) || isOpenColoringPicker(e))
 				dispatchTopLevelKey(e);
 		});
-		// Manual auto-hide for the path context menu. PopupWindow's built-in autoHide reliably
-		// fires when the click target lands on a recycled node (e.g. a TableRow that gets
-		// rebuilt as the selection model changes), but stays put when the click is on the same
-		// persistent node that owns the menu — the canvas is the textbook case. We mirror the
-		// auto-hide behaviour here so any press inside the DiskView root closes the menu, and
-		// consume the press so the underlying handler (drill, navigate) doesn't also fire — the
-		// click was clearly meant as "dismiss," not "do something else."
+		// Manual auto-hide for open context/picker menus. Anchoring coloringModeMenu to root keeps
+		// PopupWindow.isOwnerNodeEvent true for every press inside DiskView (while preserving Esc and
+		// outside-view auto-hide), so isShowing() identifies the exact dismissing gesture deterministically
+		// without any elapsed-time window. Matching MOUSE_RELEASED and MOUSE_CLICKED events are also filtered
+		// at root so clicking a breadcrumb, pill, or sector to dismiss a menu never triggers navigation.
 		root.addEventFilter(MouseEvent.MOUSE_PRESSED, e -> {
-			long now = System.nanoTime();
-			boolean clickedModePill = isEventInside(coloringModePill, e.getTarget());
-			boolean autoHiddenThisPress = now - lastColoringMenuAutoHideNanos < AUTO_HIDE_EVENT_WINDOW_NANOS;
 			boolean dismissedPathMenu = pathContextMenu.isShowing();
-			if (clickedModePill && (coloringModeMenu.isShowing() || autoHiddenThisPress)) {
-				hideColoringModeMenu();
-				if (dismissedPathMenu) {
-					pathContextMenu.hide();
-				}
-				suppressNextPillAction = true;
-				dismissedMenuOnPress = true;
-				e.consume();
-				return;
-			}
-			suppressNextPillAction = false;
-			boolean dismissedColorMenu = !clickedModePill && (coloringModeMenu.isShowing() || autoHiddenThisPress);
+			boolean dismissedColorMenu = coloringModeMenu.isShowing();
 			dismissedMenuOnPress = dismissedPathMenu || dismissedColorMenu;
 			if (dismissedPathMenu) {
 				pathContextMenu.hide();
 			}
-			if (coloringModeMenu.isShowing()) {
-				hideColoringModeMenu();
+			if (dismissedColorMenu) {
+				coloringModeMenu.hide();
 			}
-			if (dismissedMenuOnPress && !clickedModePill) {
+			if (dismissedMenuOnPress) {
 				e.consume();
+			}
+		});
+		root.addEventFilter(MouseEvent.MOUSE_RELEASED, e -> {
+			if (dismissedMenuOnPress) {
+				e.consume();
+				// Fallback reset if the pointer was dragged off-target and no MOUSE_CLICKED is synthesized.
+				Platform.runLater(() -> dismissedMenuOnPress = false);
+			}
+		});
+		root.addEventFilter(MouseEvent.MOUSE_CLICKED, e -> {
+			if (dismissedMenuOnPress) {
+				dismissedMenuOnPress = false;
+				e.consume();
+			}
+		});
+		root.addEventFilter(ScrollEvent.SCROLL, e -> {
+			if (coloringModeMenu.isShowing()) {
+				coloringModeMenu.hide();
+			}
+			if (pathContextMenu.isShowing()) {
+				pathContextMenu.hide();
 			}
 		});
 
@@ -771,6 +776,7 @@ public final class DiskView {
 						new HelpRow("U", "Toggle size units (GB / GiB)"),
 						new HelpRow("V", "Cycle visualization (sunburst / heatmap / Voronoi)"),
 						new HelpRow("C", "Cycle coloring mode"),
+						new HelpRow(isMac() ? "\u21e7 C" : "Shift+C", "Open coloring picker & color key"),
 						new HelpRow("H", "Hide / show free space"),
 						new HelpRow("T", "Toggle theme (dark / light)"),
 						new HelpRow("A", "Show About"),
@@ -835,6 +841,23 @@ public final class DiskView {
 
 	DirectoryNode scanRoot() {
 		return scanRoot;
+	}
+
+	DirectoryNode viewRoot() {
+		return viewRoot;
+	}
+
+	HBox breadcrumb() {
+		return breadcrumb;
+	}
+
+	boolean isHelpOverlayVisible() {
+		return helpOverlay != null && helpOverlay.isVisible();
+	}
+
+	void cancelAnimationsForTest() {
+		sunburst.cancelAnimation();
+		heatmap.cancelAnimation();
 	}
 
 	Volume displayVolume() {
@@ -910,7 +933,7 @@ public final class DiskView {
 		try {
 			// Best-effort popup dismissal during tab close / headless test teardown when the owner peer may already be gone.
 			pathContextMenu.hide();
-			hideColoringModeMenu();
+			coloringModeMenu.hide();
 		} catch (RuntimeException ignored) {
 		}
 		contentsPane.fileLoader().invalidate();
@@ -1020,6 +1043,16 @@ public final class DiskView {
 			if (!anyOverlayVisible()) {
 				emitUserAction("Shift+Del", "delete-permanently");
 				handleShiftDeleteKey();
+			}
+			e.consume();
+			return;
+		}
+		// Shift+C opens (or closes) the coloring-mode picker popup and displays the active mode's color key for
+		// keyboard-only users without adding the pill to the Tab focus ring.
+		if (isOpenColoringPicker(e)) {
+			if (!anyOverlayVisible()) {
+				emitUserAction("Shift+C", "toggle-coloring-menu");
+				toggleColoringModeMenu();
 			}
 			e.consume();
 			return;
@@ -1136,6 +1169,10 @@ public final class DiskView {
 
 	private static boolean isSelectAll(KeyEvent e) {
 		return e.getCode() == KeyCode.A && e.isShortcutDown() && !e.isAltDown() && !e.isShiftDown();
+	}
+
+	private static boolean isOpenColoringPicker(KeyEvent e) {
+		return e.getCode() == KeyCode.C && e.isShiftDown() && !e.isShortcutDown() && !e.isAltDown();
 	}
 
 	private boolean anyOverlayVisible() {
@@ -1975,6 +2012,9 @@ public final class DiskView {
 		}
 		nodeColors = fresh;
 		refreshColoringModePill();
+		if (coloringModeMenu.isShowing()) {
+			populateColoringModeMenu();
+		}
 		sunburst.refreshAnimationColors();
 		heatmap.refreshAnimationColors();
 		voronoi.refreshAnimationColors();
@@ -2031,6 +2071,9 @@ public final class DiskView {
 		}
 		nodeColors = fresh;
 		refreshColoringModePill();
+		if (coloringModeMenu.isShowing()) {
+			populateColoringModeMenu();
+		}
 		sunburst.refreshAnimationColors();
 		heatmap.refreshAnimationColors();
 		voronoi.refreshAnimationColors();
@@ -2085,54 +2128,56 @@ public final class DiskView {
 			item.setToggleGroup(group);
 			item.setSelected(currentColoringMode != null && mode.id().equals(currentColoringMode.id()));
 			item.setOnAction(e -> {
-				coloringMenuClosedExplicitly = true;
 				emitUserAction("ModePill", "select-coloring");
 				setColoringMode(mode);
-				root.requestFocus();
 			});
 			items.add(item);
 		}
 		return items;
 	}
 
-	private void hideColoringModeMenu() {
-		if (coloringModeMenu.isShowing()) {
-			coloringMenuClosedExplicitly = true;
-			coloringModeMenu.hide();
+	void populateColoringModeMenu() {
+		List<MenuItem> entries = new ArrayList<>(buildColoringModeMenuItems());
+		String legend = currentColoringMode != null ? currentColoringMode.legend() : null;
+		if (legend != null && !legend.isBlank()) {
+			entries.add(new SeparatorMenuItem());
+			for (String rawLine : legend.strip().split("\\R")) {
+				String line = rawLine.strip();
+				if (!line.isEmpty()) {
+					MenuItem legendItem = new MenuItem(line);
+					legendItem.setDisable(true);
+					entries.add(legendItem);
+				}
+			}
 		}
+		coloringModeMenu.getItems().setAll(entries);
 	}
 
-	private void toggleColoringModeMenu() {
-		if (suppressNextPillAction) {
-			suppressNextPillAction = false;
-			return;
-		}
+	void toggleColoringModeMenu() {
 		if (pathContextMenu.isShowing()) {
 			pathContextMenu.hide();
 		}
 		if (coloringModeMenu.isShowing()) {
-			hideColoringModeMenu();
-			root.requestFocus();
+			coloringModeMenu.hide();
 			return;
 		}
-		coloringModeMenu.getItems().setAll(buildColoringModeMenuItems());
-		coloringModeMenu.show(coloringModePill, Side.BOTTOM, 0, 4);
+		populateColoringModeMenu();
+		if (root.getScene() == null || root.getScene().getWindow() == null || !root.getScene().getWindow().isShowing()) {
+			return;
+		}
+		coloringModeMenu.getScene().getStylesheets().setAll(root.getScene().getStylesheets());
+		Bounds pillBounds = coloringModePill.localToScreen(coloringModePill.getBoundsInLocal());
+		if (pillBounds != null) {
+			coloringModeMenu.show(root, pillBounds.getMinX(), pillBounds.getMaxY() + 4.0);
+		} else {
+			coloringModeMenu.show(coloringModePill, Side.BOTTOM, 0, 4);
+		}
 	}
 
 	/** Test hook to drive hover-caption rendering across visualizations without synthetic window coordinates. */
 	void setHoverNodeForTest(DirectoryNode node) {
 		this.hoverNode = node;
 		redraw();
-	}
-
-	private static boolean isEventInside(Node ancestor, Object target) {
-		if (!(target instanceof Node n))
-			return false;
-		for (Node cur = n; cur != null; cur = cur.getParent()) {
-			if (cur == ancestor)
-				return true;
-		}
-		return false;
 	}
 
 	/**

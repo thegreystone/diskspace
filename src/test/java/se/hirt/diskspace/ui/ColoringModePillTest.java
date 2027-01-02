@@ -28,12 +28,19 @@
  */
 package se.hirt.diskspace.ui;
 
+import javafx.event.Event;
+import javafx.scene.Node;
 import javafx.scene.Scene;
+import javafx.scene.control.Label;
+import javafx.scene.control.MenuItem;
 import javafx.scene.control.RadioMenuItem;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
+import javafx.scene.input.MouseButton;
+import javafx.scene.input.MouseEvent;
 import javafx.scene.layout.StackPane;
 import javafx.scene.paint.Color;
+import javafx.stage.Stage;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -87,7 +94,7 @@ class ColoringModePillTest {
 						"Mode pill must not steal keyboard focus from DiskView shortcuts");
 
 				String classicTip = view.coloringModeTooltip().getText();
-				assertTrue(classicTip.contains("Classic  (Press C to cycle)"), classicTip);
+				assertTrue(classicTip.contains("Classic  (Press C to cycle, Shift+C for picker)"), classicTip);
 				assertTrue(classicTip.contains("12-hue palette"), classicTip);
 				assertTrue(classicTip.contains("Color key:"), classicTip);
 
@@ -96,8 +103,8 @@ class ColoringModePillTest {
 				assertEquals("bw", view.currentColoringMode().id());
 				assertEquals("Black & White \u25be", view.coloringModePill().getText());
 				String bwTip = view.coloringModeTooltip().getText();
-				assertTrue(bwTip.contains("Black & White  (Press C to cycle)"), bwTip);
-				assertTrue(bwTip.contains("Large files (\u2265 1 GB): bright red"), bwTip);
+				assertTrue(bwTip.contains("Black & White  (Press C to cycle, Shift+C for picker)"), bwTip);
+				assertTrue(bwTip.contains("Individually displayed files: bright red"), bwTip);
 
 				// Build popup menu items: Black & White should be selected; triggering Classic switches back.
 				List<RadioMenuItem> items = view.buildColoringModeMenuItems();
@@ -215,7 +222,8 @@ class ColoringModePillTest {
 					assertEquals("Reclaimable \u00b7 " + expectedInitialSummary + " \u25be",
 							view.coloringModePill().getText());
 					String tip = view.coloringModeTooltip().getText();
-					assertTrue(tip.contains("Reclaimable \u00b7 " + expectedInitialSummary + "  (Press C to cycle)"), tip);
+					assertTrue(tip.contains("Reclaimable \u00b7 " + expectedInitialSummary
+							+ "  (Press C to cycle, Shift+C for picker)"), tip);
 					assertTrue(tip.contains("Teal: rebuildable build output"), tip);
 					assertEquals(semanticTeal, view.getNodeColor(targetDir));
 
@@ -278,6 +286,106 @@ class ColoringModePillTest {
 		assertTrue(new BlackAndWhiteColoringMode().tooltipText(null).contains("Color key:"));
 	}
 
+	@Test
+	void pickerShortcutExposesLegendPreservesTableFocusAndFiltersDismissClicks() throws Exception {
+		onFxThread(() -> {
+			DiskView view = createTestView(tempDir);
+			Stage stage = new Stage();
+			try {
+				DirectoryNode root = new DirectoryNode(null, "Root", tempDir);
+				DirectoryNode child = root.addChild("child", tempDir.resolve("child"));
+				child.addFile(1_000_000L);
+				child.markDone();
+				root.markDone();
+				root.sortBySizeRecursive();
+
+				Scene scene = new Scene(new StackPane(view.getRoot()), 900, 620);
+				stage.setScene(scene);
+				stage.show();
+				view.getRoot().applyCss();
+				view.getRoot().layout();
+
+				view.setTestTree(root);
+				view.setColoringMode(ColoringModes.byId("classic"));
+				view.navigateTo(child);
+				view.cancelAnimationsForTest();
+				assertEquals(child, view.viewRoot());
+
+				// Focus the contents table and verify choosing or closing a mode never yanks focus away from it.
+				view.contentsPane().table().requestFocus();
+				assertEquals(view.contentsPane().table(), scene.getFocusOwner());
+
+				// Shift+C opens the picker popup and populates disabled color-key legend items at the bottom.
+				Event.fireEvent(view.contentsPane().table(), shiftKeyPressed(KeyCode.C));
+				assertTrue(view.coloringModeMenu().isShowing(), "Shift+C must open the coloring-mode picker");
+				assertTrue(view.coloringModeMenu().getItems().stream()
+						.anyMatch(i -> i.isDisable() && i.getText() != null && i.getText().contains("12-hue palette")));
+
+				// Selecting Black & White updates the mode and keeps table focus intact.
+				RadioMenuItem bwRadio = view.coloringModeMenu().getItems().stream()
+						.filter(RadioMenuItem.class::isInstance)
+						.map(RadioMenuItem.class::cast)
+						.filter(i -> "Black & White".equals(i.getText()))
+						.findFirst()
+						.orElseThrow();
+				bwRadio.fire();
+				view.coloringModeMenu().hide();
+				assertEquals("bw", view.currentColoringMode().id());
+				assertEquals(view.contentsPane().table(), scene.getFocusOwner(),
+						"Choosing a coloring mode must preserve focus on the contents table");
+
+				// Re-open via Shift+C: menu now includes Black & White's updated legend; Esc closes without opening
+				// Help and without swallowing an immediate click 0 ms later.
+				Event.fireEvent(view.contentsPane().table(), shiftKeyPressed(KeyCode.C));
+				assertTrue(view.coloringModeMenu().isShowing());
+				assertTrue(view.coloringModeMenu().getItems().stream()
+						.map(MenuItem::getText)
+						.anyMatch(t -> t != null && t.contains("Individually displayed files: bright red")));
+				Event.fireEvent(view.coloringModeMenu().getScene(), keyPressed(KeyCode.ESCAPE));
+				assertFalse(view.coloringModeMenu().isShowing(), "Escape must close the open coloring-mode picker");
+				assertFalse(view.isHelpOverlayVisible(), "Closing the picker with Escape must not open Help");
+
+				Label rootCrumb = (Label) view.breadcrumb().getChildren().getFirst();
+				// Immediate click right after Escape (0 ms elapsed!) is NOT swallowed and navigates up to root.
+				firePrimaryClick(rootCrumb);
+				assertEquals(root, view.viewRoot(), "Click immediately after Escape dismissal must not be swallowed");
+
+				// Drill back into child, open the picker, and click the ancestor breadcrumb to dismiss the menu:
+				// the dismissing click MUST be filtered so viewRoot stays on child!
+				view.cancelAnimationsForTest();
+				view.navigateTo(child);
+				view.cancelAnimationsForTest();
+				assertEquals(child, view.viewRoot());
+				rootCrumb = (Label) view.breadcrumb().getChildren().getFirst();
+
+				Event.fireEvent(view.contentsPane().table(), shiftKeyPressed(KeyCode.C));
+				assertTrue(view.coloringModeMenu().isShowing());
+				firePrimaryClick(rootCrumb);
+				assertFalse(view.coloringModeMenu().isShowing(), "Press on breadcrumb must dismiss the open picker");
+				assertEquals(child, view.viewRoot(),
+						"Dismissing click on breadcrumb must be filtered and not navigate up");
+
+				// The next click on the breadcrumb navigates up normally.
+				firePrimaryClick(rootCrumb);
+				assertEquals(root, view.viewRoot());
+
+				// Clicking the pill itself while the menu is showing toggles it closed without re-opening or stealing table focus.
+				view.contentsPane().table().requestFocus();
+				assertEquals(view.contentsPane().table(), scene.getFocusOwner());
+				Event.fireEvent(view.contentsPane().table(), shiftKeyPressed(KeyCode.C));
+				assertTrue(view.coloringModeMenu().isShowing());
+				firePrimaryClick(view.coloringModePill());
+				assertFalse(view.coloringModeMenu().isShowing(),
+						"Clicking the mode pill while the picker is open must close it without re-opening");
+				assertEquals(view.contentsPane().table(), scene.getFocusOwner());
+			} finally {
+				view.shutdown();
+				stage.hide();
+			}
+			return null;
+		});
+	}
+
 	private static DiskView createTestView(Path path) {
 		Volume volume = new Volume("Test", "test", path, 10_000_000_000L, 5_000_000_000L, 5_000_000_000L,
 				"test", StorageProfile.UNKNOWN);
@@ -295,5 +403,18 @@ class ColoringModePillTest {
 
 	private static KeyEvent keyPressed(KeyCode code) {
 		return new KeyEvent(KeyEvent.KEY_PRESSED, "", "", code, false, false, false, false);
+	}
+
+	private static KeyEvent shiftKeyPressed(KeyCode code) {
+		return new KeyEvent(KeyEvent.KEY_PRESSED, "", "", code, true, false, false, false);
+	}
+
+	private static void firePrimaryClick(Node target) {
+		Event.fireEvent(target, new MouseEvent(MouseEvent.MOUSE_PRESSED, 5, 5, 5, 5,
+				MouseButton.PRIMARY, 1, false, false, false, false, true, false, false, false, false, true, null));
+		Event.fireEvent(target, new MouseEvent(MouseEvent.MOUSE_RELEASED, 5, 5, 5, 5,
+				MouseButton.PRIMARY, 1, false, false, false, false, false, false, false, false, false, true, null));
+		Event.fireEvent(target, new MouseEvent(MouseEvent.MOUSE_CLICKED, 5, 5, 5, 5,
+				MouseButton.PRIMARY, 1, false, false, false, false, false, false, false, false, false, true, null));
 	}
 }

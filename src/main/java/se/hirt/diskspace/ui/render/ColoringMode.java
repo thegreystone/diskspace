@@ -79,7 +79,7 @@ public interface ColoringMode {
 		if (badgeSummary != null && !badgeSummary.isBlank()) {
 			sb.append(" \u00b7 ").append(badgeSummary.strip());
 		}
-		sb.append("  (Press C to cycle)");
+		sb.append("  (Press C to cycle, Shift+C for picker)");
 		String desc = description();
 		if (desc != null && !desc.isBlank()) {
 			sb.append("\n\n").append(desc.strip());
