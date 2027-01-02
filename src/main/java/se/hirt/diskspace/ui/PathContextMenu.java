@@ -58,6 +58,8 @@ final class PathContextMenu {
 
 		void toggleVisualization();
 
+		void cycleColoring();
+
 		void toggleFreeSpace();
 
 		boolean volumeRoot();
@@ -93,6 +95,7 @@ final class PathContextMenu {
 	private final MenuItem rescanItem = new MenuItem("Re-scan");
 	private final MenuItem toggleUnitsItem = new MenuItem("Toggle Size Units");
 	private final MenuItem toggleVizItem = new MenuItem("Toggle Visualization");
+	private final MenuItem cycleColoringItem = new MenuItem("Cycle Coloring Mode");
 	private final MenuItem toggleFreeSpaceItem = new MenuItem("Hide / Show Free Space");
 	private final MenuItem toggleThemeItem = new MenuItem("Toggle Theme");
 	private final MenuItem preferencesItem = new MenuItem("Preferences…");
@@ -169,6 +172,10 @@ final class PathContextMenu {
 		toggleVizItem.setOnAction(e -> {
 			callbacks.emitUserAction("ContextMenu", "toggle-mode");
 			callbacks.toggleVisualization();
+		});
+		cycleColoringItem.setOnAction(e -> {
+			callbacks.emitUserAction("ContextMenu", "cycle-coloring");
+			callbacks.cycleColoring();
 		});
 		toggleFreeSpaceItem.setOnAction(e -> {
 			callbacks.emitUserAction("ContextMenu", "toggle-hide-free-space");
@@ -255,8 +262,8 @@ final class PathContextMenu {
 					// Preferences sits in its own section above Quit per the app's menu hierarchy:
 					// it's the only entry that mutates persisted state, so the separators flag it
 					// as distinct from the transient view-toggle actions above it.
-					menu.getItems().addAll(helpItem, rescanItem, toggleUnitsItem, toggleVizItem, toggleFreeSpaceItem,
-							toggleThemeItem, new SeparatorMenuItem(), preferencesItem, aboutItem,
+					menu.getItems().addAll(helpItem, rescanItem, toggleUnitsItem, toggleVizItem, cycleColoringItem,
+							toggleFreeSpaceItem, toggleThemeItem, new SeparatorMenuItem(), preferencesItem, aboutItem,
 							new SeparatorMenuItem(), quitItem);
 				}
 			}

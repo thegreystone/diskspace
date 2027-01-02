@@ -1583,8 +1583,11 @@ public final class HeatmapVisualization implements Visualization {
 		} else {
 			return;
 		}
-		String text = truncate(name, 60) + "  —  "
-				+ (hoverNode == null ? SizeFormat.format(bytes) : ctx.sizeWithShare(hoverNode));
+		String reason = (hoverNode != null && host != null) ? host.colors().reasonFor(hoverNode) : null;
+		String detail = hoverNode == null
+				? SizeFormat.format(bytes)
+				: ctx.hoverDetail(hoverNode, reason == null ? null : truncate(reason.strip(), 70));
+		String text = truncate(name, 60) + "  —  " + detail;
 		g.setFont(OVERLAY_FONT);
 		double pad = 8;
 		double textW = Math.min(w - 24, 6.5 * text.length() + 2 * pad);

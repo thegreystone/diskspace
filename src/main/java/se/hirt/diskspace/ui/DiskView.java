@@ -35,21 +35,32 @@ import javafx.animation.Timeline;
 import javafx.application.Platform;
 import javafx.collections.ListChangeListener;
 import javafx.collections.ObservableList;
+import javafx.geometry.Bounds;
 import javafx.geometry.Insets;
 import javafx.geometry.Orientation;
 import javafx.geometry.Pos;
+import javafx.geometry.Side;
+import javafx.scene.Cursor;
+import javafx.scene.Node;
 import javafx.scene.canvas.Canvas;
 import javafx.scene.canvas.GraphicsContext;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
+import javafx.scene.control.ContextMenu;
 import javafx.scene.control.Label;
+import javafx.scene.control.MenuItem;
+import javafx.scene.control.RadioMenuItem;
+import javafx.scene.control.SeparatorMenuItem;
 import javafx.scene.control.SplitPane;
+import javafx.scene.control.ToggleGroup;
 import javafx.scene.control.Tooltip;
+import javafx.scene.input.ContextMenuEvent;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.input.MouseButton;
 import javafx.scene.input.MouseEvent;
+import javafx.scene.input.ScrollEvent;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Pane;
@@ -196,6 +207,11 @@ public final class DiskView {
 	private final Label strategyBadge;
 	private final Button stopScanButton = new Button("Stop Scan");
 	private final Tooltip strategyBadgeTooltip;
+	private final Button coloringModePill = new Button();
+	private final Tooltip coloringModeTooltip = new Tooltip();
+	private final ContextMenu coloringModeMenu = new ContextMenu();
+	private ColoringMode cachedPillMode;
+	private String cachedPillSummary;
 	/**
 	 * Opacity pulse on {@link #strategyBadge} while scanning — ramps 1.0 → 0.5 → 1.0 every ~1.2 s, autoreverse,
 	 * indefinite. Played on scan start, stopped on completion / error / cancel; opacity is reset to 1.0 before hiding
@@ -224,6 +240,7 @@ public final class DiskView {
 	private DirectoryNode viewRoot;
 	private DirectoryNode hoverNode;
 	private boolean dismissedMenuOnPress;
+	private boolean suppressContextMenuForDismissingPress;
 	private boolean hoveringHub;
 	private boolean hoveringFreeSpace;
 	private boolean hoveringReserved;
@@ -368,10 +385,24 @@ public final class DiskView {
 		this.stagingTray = new StagingTray(trash, () -> this.scheme, styleRefreshers,
 				() -> activeScanState.physical, this::updateAfterDelete);
 		stagingTray.setScanning(scanning);
-		// Keep staging feedback outside the resolver so it never enters the colour cache.
-		NodeColorResolver canvasColors = node -> {
-			Color base = nodeColors.colorFor(node);
-			return isNodeStaged(node) ? base.interpolate(scheme.background(), 0.6) : base;
+		// Keep staging feedback outside the resolver so it never enters the colour cache, while forwarding semantic
+		// hover reasons and pill summaries to the active resolver.
+		NodeColorResolver canvasColors = new NodeColorResolver() {
+			@Override
+			public Color colorFor(DirectoryNode node) {
+				Color base = nodeColors.colorFor(node);
+				return isNodeStaged(node) ? base.interpolate(scheme.background(), 0.6) : base;
+			}
+
+			@Override
+			public String reasonFor(DirectoryNode node) {
+				return nodeColors.reasonFor(node);
+			}
+
+			@Override
+			public String badgeSummary() {
+				return nodeColors.badgeSummary();
+			}
 		};
 		VisualizationHost vizHost = new VisualizationHost() {
 			@Override
@@ -416,6 +447,11 @@ public final class DiskView {
 			}
 
 			@Override
+			public void cycleColoring() {
+				cycleColoringMode();
+			}
+
+			@Override
 			public void toggleFreeSpace() {
 				toggleHideFreeSpace();
 			}
@@ -450,10 +486,11 @@ public final class DiskView {
 		canvas.heightProperty().addListener((o, a, b) -> redrawWith("resize"));
 		canvas.setOnMouseMoved(e -> handleMouseMove(e.getX(), e.getY()));
 		canvas.setOnMouseExited(e -> {
-			// While the context menu is up, keep the right-clicked sector visually pinned —
+			// While the path context menu is up, keep the hovered sector visually pinned —
 			// the popup window's bounds steal mouse-exit events from the canvas as the cursor
 			// crosses onto the menu, and clearing hover state here would make the highlight
-			// disappear the moment the user moves toward an action.
+			// disappear the moment the user moves toward an action. The coloring-mode picker
+			// does not act on the hovered sector, so let canvas exit clear hover normally.
 			if (pathContextMenu.isShowing())
 				return;
 			hoverNode = null;
@@ -464,7 +501,8 @@ public final class DiskView {
 			redraw();
 		});
 		canvas.setOnMouseClicked(e -> {
-			if (dismissedMenuOnPress || pathContextMenu.isShowing() || !isChartClick(e, isMac()))
+			if (dismissedMenuOnPress || pathContextMenu.isShowing() || coloringModeMenu.isShowing()
+					|| !isChartClick(e, isMac()))
 				return;
 			handleClick(e.getX(), e.getY(), e.isShortcutDown());
 		});
@@ -492,7 +530,7 @@ public final class DiskView {
 		// scanner is actually running for this view, not whatever PREFERENCE later flips to.
 		strategyBadge = new Label(Scanner.strategyLabelFor(target));
 		styleRefreshers.add(() -> strategyBadge.setStyle("-fx-text-fill: " + css(scheme.textMuted()) + ";"
-				+ "-fx-font-size: 10px; -fx-font-weight: 600;" + "-fx-padding: 12 14 0 0;"));
+				+ "-fx-font-size: 10px; -fx-font-weight: 600;" + "-fx-padding: 12 8 0 0;"));
 		strategyBadge.setPickOnBounds(false);
 		strategyBadge.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
 		// Hidden by default — onStart turns it on for the duration of the scan.
@@ -517,17 +555,45 @@ public final class DiskView {
 		stopScanButton.setOnAction(e -> requestStopScan("button"));
 		styleRefreshers.add(() -> stopScanButton.setStyle("-fx-font-size: 11px; -fx-padding: 4 10;"
 				+ "-fx-base: " + css(scheme.surface()) + "; -fx-text-fill: " + css(scheme.textPrimary()) + ";"));
+
+		coloringModePill.setFocusTraversable(false);
+		coloringModePill.setCursor(Cursor.HAND);
+		coloringModePill.setMaxSize(Region.USE_PREF_SIZE, Region.USE_PREF_SIZE);
+		coloringModeTooltip.setShowDelay(Duration.millis(250));
+		coloringModeTooltip.setMaxWidth(340);
+		coloringModeTooltip.setWrapText(true);
+		coloringModePill.setTooltip(coloringModeTooltip);
+		coloringModeMenu.getScene().addEventFilter(KeyEvent.KEY_PRESSED, e -> {
+			if (e.getCode() == KeyCode.ESCAPE || isOpenColoringPicker(e)) {
+				coloringModeMenu.hide();
+				e.consume();
+			} else if (e.getCode() == KeyCode.C && !e.isShiftDown() && !e.isShortcutDown() && !e.isAltDown()) {
+				emitUserAction("C", "cycle-coloring");
+				cycleColoringMode();
+				e.consume();
+			} else if (e.getCode() == KeyCode.T && !e.isShiftDown() && !e.isShortcutDown() && !e.isAltDown()) {
+				emitUserAction("T", "toggle-theme");
+				Theme.toggle();
+				e.consume();
+			}
+		});
+		coloringModePill.setOnAction(e -> toggleColoringModeMenu());
+		coloringModePill.hoverProperty().addListener((o, was, is) -> restyleColoringModePill());
+		styleRefreshers.add(this::restyleColoringModePill);
+		refreshColoringModePill();
+
 		// Lay the controls out beside the breadcrumb so long folder names can elide instead
-		// of drawing underneath the stop button. Empty header space still belongs to the canvas.
+		// of drawing underneath the header controls. Empty header space still belongs to the canvas.
 		breadcrumb.setMinWidth(0);
 		BorderPane canvasHeader = new BorderPane();
 		canvasHeader.setCenter(breadcrumb);
 		BorderPane.setAlignment(breadcrumb, Pos.TOP_LEFT);
 		canvasHeader.setMaxHeight(Region.USE_PREF_SIZE);
 		canvasHeader.setPickOnBounds(false);
-		HBox scanControls = new HBox(strategyBadge, stopScanButton);
+		HBox scanControls = new HBox(strategyBadge, stopScanButton, coloringModePill);
 		scanControls.setPickOnBounds(false);
-		HBox.setMargin(stopScanButton, new Insets(7, 12, 0, 0));
+		HBox.setMargin(stopScanButton, new Insets(7, 8, 0, 0));
+		HBox.setMargin(coloringModePill, new Insets(7, 12, 0, 0));
 		canvasHeader.setRight(scanControls);
 		StackPane leftStack = new StackPane(canvasHolder, canvasHeader);
 		StackPane.setAlignment(canvasHeader, Pos.TOP_LEFT);
@@ -631,6 +697,7 @@ public final class DiskView {
 					return;
 				lastTickNanos = now;
 				nodeColors.stabilizeFinalizedTopLevels();
+				refreshColoringModePill();
 				sunburst.refreshAnimationColors();
 				heatmap.refreshAnimationColors();
 				voronoi.refreshAnimationColors();
@@ -648,21 +715,59 @@ public final class DiskView {
 		root.addEventHandler(KeyEvent.KEY_PRESSED, this::dispatchTopLevelKey);
 		// TableView otherwise consumes Select All before the view can defer it for pending files.
 		contentsPane.table().addEventFilter(KeyEvent.KEY_PRESSED, e -> {
-			if (isSelectAll(e))
+			if (isSelectAll(e) || isOpenColoringPicker(e))
 				dispatchTopLevelKey(e);
 		});
-		// Manual auto-hide for the path context menu. PopupWindow's built-in autoHide reliably
-		// fires when the click target lands on a recycled node (e.g. a TableRow that gets
-		// rebuilt as the selection model changes), but stays put when the click is on the same
-		// persistent node that owns the menu — the canvas is the textbook case. We mirror the
-		// auto-hide behaviour here so any press inside the DiskView root closes the menu, and
-		// consume the press so the underlying handler (drill, navigate) doesn't also fire — the
-		// click was clearly meant as "dismiss," not "do something else."
+		// Manual auto-hide for open context/picker menus. Anchoring coloringModeMenu to root keeps
+		// PopupWindow.isOwnerNodeEvent true for every press inside DiskView (while preserving Esc and
+		// outside-view auto-hide), so isShowing() identifies the exact dismissing gesture deterministically
+		// without any elapsed-time window. Matching MOUSE_RELEASED and MOUSE_CLICKED events are also filtered
+		// at root so clicking a breadcrumb, pill, or sector to dismiss a menu never triggers navigation.
 		root.addEventFilter(MouseEvent.MOUSE_PRESSED, e -> {
-			dismissedMenuOnPress = pathContextMenu.isShowing();
-			if (dismissedMenuOnPress) {
+			boolean dismissedPathMenu = pathContextMenu.isShowing();
+			boolean dismissedColorMenu = coloringModeMenu.isShowing();
+			dismissedMenuOnPress = dismissedPathMenu || dismissedColorMenu;
+			suppressContextMenuForDismissingPress = dismissedMenuOnPress;
+			if (dismissedPathMenu) {
 				pathContextMenu.hide();
+			}
+			if (dismissedColorMenu) {
+				coloringModeMenu.hide();
+			}
+			if (dismissedMenuOnPress) {
 				e.consume();
+			}
+		});
+		root.addEventFilter(ContextMenuEvent.CONTEXT_MENU_REQUESTED, e -> {
+			if (suppressContextMenuForDismissingPress) {
+				suppressContextMenuForDismissingPress = false;
+				e.consume();
+			}
+		});
+		root.addEventFilter(MouseEvent.MOUSE_RELEASED, e -> {
+			if (dismissedMenuOnPress || suppressContextMenuForDismissingPress) {
+				if (dismissedMenuOnPress) {
+					e.consume();
+				}
+				// Fallback reset after any synchronous MOUSE_CLICKED / CONTEXT_MENU_REQUESTED dispatch completes.
+				Platform.runLater(() -> {
+					dismissedMenuOnPress = false;
+					suppressContextMenuForDismissingPress = false;
+				});
+			}
+		});
+		root.addEventFilter(MouseEvent.MOUSE_CLICKED, e -> {
+			if (dismissedMenuOnPress) {
+				dismissedMenuOnPress = false;
+				e.consume();
+			}
+		});
+		root.addEventFilter(ScrollEvent.SCROLL, e -> {
+			if (coloringModeMenu.isShowing()) {
+				coloringModeMenu.hide();
+			}
+			if (pathContextMenu.isShowing()) {
+				pathContextMenu.hide();
 			}
 		});
 
@@ -690,6 +795,7 @@ public final class DiskView {
 						new HelpRow("U", "Toggle size units (GB / GiB)"),
 						new HelpRow("V", "Cycle visualization (sunburst / heatmap / Voronoi)"),
 						new HelpRow("C", "Cycle coloring mode"),
+						new HelpRow(isMac() ? "\u21e7 C" : "Shift+C", "Open coloring picker & color key"),
 						new HelpRow("H", "Hide / show free space"),
 						new HelpRow("T", "Toggle theme (dark / light)"),
 						new HelpRow("A", "Show About"),
@@ -756,6 +862,23 @@ public final class DiskView {
 		return scanRoot;
 	}
 
+	DirectoryNode viewRoot() {
+		return viewRoot;
+	}
+
+	HBox breadcrumb() {
+		return breadcrumb;
+	}
+
+	boolean isHelpOverlayVisible() {
+		return helpOverlay != null && helpOverlay.isVisible();
+	}
+
+	void cancelAnimationsForTest() {
+		sunburst.cancelAnimation();
+		heatmap.cancelAnimation();
+	}
+
 	Volume displayVolume() {
 		return displayVolume;
 	}
@@ -766,6 +889,34 @@ public final class DiskView {
 
 	Button stopScanButton() {
 		return stopScanButton;
+	}
+
+	Button coloringModePill() {
+		return coloringModePill;
+	}
+
+	Tooltip coloringModeTooltip() {
+		return coloringModeTooltip;
+	}
+
+	ContextMenu coloringModeMenu() {
+		return coloringModeMenu;
+	}
+
+	ColoringMode currentColoringMode() {
+		return currentColoringMode;
+	}
+
+	DirectoryNode hoverNodeForTest() {
+		return hoverNode;
+	}
+
+	Canvas canvasForTest() {
+		return canvas;
+	}
+
+	boolean isPathContextMenuShowingForTest() {
+		return pathContextMenu.isShowing();
 	}
 
 	private void setScanning(boolean scanning) {
@@ -810,6 +961,12 @@ public final class DiskView {
 	 */
 	public void shutdown() {
 		closed = true;
+		try {
+			// Best-effort popup dismissal during tab close / headless test teardown when the owner peer may already be gone.
+			pathContextMenu.hide();
+			coloringModeMenu.hide();
+		} catch (RuntimeException ignored) {
+		}
 		contentsPane.fileLoader().invalidate();
 		ScanRunState previous = activeScanState;
 		activeScanState = new ScanRunState(scanGeneration.incrementAndGet(), null);
@@ -917,6 +1074,16 @@ public final class DiskView {
 			if (!anyOverlayVisible()) {
 				emitUserAction("Shift+Del", "delete-permanently");
 				handleShiftDeleteKey();
+			}
+			e.consume();
+			return;
+		}
+		// Shift+C opens (or closes) the coloring-mode picker popup and displays the active mode's color key for
+		// keyboard-only users without adding the pill to the Tab focus ring.
+		if (isOpenColoringPicker(e)) {
+			if (!anyOverlayVisible()) {
+				emitUserAction("Shift+C", "toggle-coloring-menu");
+				toggleColoringModeMenu();
 			}
 			e.consume();
 			return;
@@ -1033,6 +1200,10 @@ public final class DiskView {
 
 	private static boolean isSelectAll(KeyEvent e) {
 		return e.getCode() == KeyCode.A && e.isShortcutDown() && !e.isAltDown() && !e.isShiftDown();
+	}
+
+	private static boolean isOpenColoringPicker(KeyEvent e) {
+		return e.getCode() == KeyCode.C && e.isShiftDown() && !e.isShortcutDown() && !e.isAltDown();
 	}
 
 	private boolean anyOverlayVisible() {
@@ -1165,6 +1336,7 @@ public final class DiskView {
 		rankCache.clear();
 		stableRankCache.clear();
 		nodeColors.onTreeMutated();
+		refreshColoringModePill();
 		if (currentVisualization == voronoi)
 			voronoi.prepareLayoutTransition();
 		else
@@ -1257,6 +1429,7 @@ public final class DiskView {
 		// into the next scan tree.
 		nodeColors.setScanRoot(null);
 		nodeColors.setHiddenNode(null);
+		refreshColoringModePill();
 		stableRankCache.clear();
 		contentsPane.resetForRescan();
 		sunburst.cancelAnimation();
@@ -1457,6 +1630,7 @@ public final class DiskView {
 					// overtook it. Same for the top-level palette allocation: redo it in final-size order so the
 					// largest top-level family gets its hashed index first.
 					nodeColors.onScanComplete();
+					refreshColoringModePill();
 					sunburst.refreshAnimationColors();
 					heatmap.refreshAnimationColors();
 					voronoi.layoutWillChange();
@@ -1487,6 +1661,7 @@ public final class DiskView {
 					ProgressSnapshot p = runState.progress;
 					telemetry.commitScan(partialRoot, p.files(), p.bytes(), runState.permDeniedCount, "stopped");
 					nodeColors.onScanComplete();
+					refreshColoringModePill();
 					sunburst.refreshAnimationColors();
 					heatmap.refreshAnimationColors();
 					voronoi.layoutWillChange();
@@ -1518,6 +1693,7 @@ public final class DiskView {
 					strategyBadgeTooltip.setText(t + "\nPress R to scan again.");
 					strategyBadge.setVisible(true);
 					nodeColors.onScanComplete();
+					refreshColoringModePill();
 					sunburst.refreshAnimationColors();
 					heatmap.refreshAnimationColors();
 					voronoi.layoutWillChange();
@@ -1608,6 +1784,7 @@ public final class DiskView {
 	// ---- table & path targets --------------------------------------------
 
 	private void refreshAfterUnitChange() {
+		refreshColoringModePill();
 		refreshTable();
 		contentsPane.refreshCells();
 		stagingTray.refreshCells();
@@ -1865,6 +2042,11 @@ public final class DiskView {
 			fresh.onScanComplete();
 		}
 		nodeColors = fresh;
+		refreshColoringModePill();
+		syncColoringModeMenuStylesheets();
+		if (coloringModeMenu.isShowing()) {
+			populateColoringModeMenu();
+		}
 		sunburst.refreshAnimationColors();
 		heatmap.refreshAnimationColors();
 		voronoi.refreshAnimationColors();
@@ -1884,9 +2066,7 @@ public final class DiskView {
 
 	/**
 	 * Cycle to the next registered {@link ColoringMode} in this tab. In-session only — matches {@code V}
-	 * (visualization) and {@code U} (size unit). Preferences still owns the persisted default. A fresh resolver is
-	 * built so the new mode's caches don't inherit colours computed under the old recipe; current scan / hidden-node
-	 * state is replayed onto it so the next render finds the resolver fully primed.
+	 * (visualization) and {@code U} (size unit). Preferences still owns the persisted default.
 	 */
 	private void cycleColoringMode() {
 		List<ColoringMode> all = ColoringModes.all();
@@ -1899,7 +2079,20 @@ public final class DiskView {
 				break;
 			}
 		}
-		ColoringMode next = all.get((idx + 1) % all.size());
+		setColoringMode(all.get((idx + 1) % all.size()));
+	}
+
+	/**
+	 * Switch this tab to {@code next} {@link ColoringMode} (in-session only; {@link Settings} keeps the persisted
+	 * startup default). Builds a fresh resolver so caches don't carry colours from the previous mode and replays the
+	 * active scan / hidden-node state onto it before refreshing the mode pill, table swatches, and canvas.
+	 */
+	void setColoringMode(ColoringMode next) {
+		Objects.requireNonNull(next, "next");
+		if (currentColoringMode != null && currentColoringMode.id().equals(next.id())) {
+			refreshColoringModePill();
+			return;
+		}
 		currentColoringMode = next;
 		NodeColorResolver fresh = next.createResolver(scheme, this::sortedRank);
 		// Replay lifecycle state so the new resolver matches what the old one was holding.
@@ -1909,12 +2102,122 @@ public final class DiskView {
 			fresh.onScanComplete();
 		}
 		nodeColors = fresh;
+		refreshColoringModePill();
+		if (coloringModeMenu.isShowing()) {
+			populateColoringModeMenu();
+		}
 		sunburst.refreshAnimationColors();
 		heatmap.refreshAnimationColors();
 		voronoi.refreshAnimationColors();
 		// Table swatches are repainted from the cell factory on the next refresh; the canvas needs an explicit redraw.
 		contentsPane.refreshCells();
 		redrawWith("coloring-change");
+	}
+
+	private void restyleColoringModePill() {
+		boolean hovered = coloringModePill.isHover();
+		Color fill = scheme.surface().deriveColor(0, 1, 1, hovered ? 0.96 : 0.78);
+		Color border = hovered
+				? scheme.accent().deriveColor(0, 1, 1, 0.55)
+				: scheme.textMuted().deriveColor(0, 1, 1, 0.28);
+		Color text = hovered ? scheme.textPrimary() : scheme.textMuted();
+		coloringModePill.setStyle(
+				"-fx-background-color: " + css(fill) + ";"
+						+ "-fx-border-color: " + css(border) + ";"
+						+ "-fx-background-radius: 10; -fx-border-radius: 10;"
+						+ "-fx-background-insets: 0; -fx-border-insets: 0; -fx-border-width: 1;"
+						+ "-fx-text-fill: " + css(text) + ";"
+						+ "-fx-font-size: 10.5px; -fx-font-weight: 600; -fx-padding: 3 9 3 9;");
+	}
+
+	void refreshColoringModePill() {
+		if (currentColoringMode == null)
+			return;
+		String summary = nodeColors != null ? nodeColors.badgeSummary() : null;
+		String hasSummary = (summary != null && !summary.isBlank()) ? summary.strip() : null;
+		if (currentColoringMode == cachedPillMode && Objects.equals(hasSummary, cachedPillSummary))
+			return;
+		cachedPillMode = currentColoringMode;
+		cachedPillSummary = hasSummary;
+		String pillText = hasSummary == null
+				? currentColoringMode.displayName() + " \u25be"
+				: currentColoringMode.displayName() + " \u00b7 " + hasSummary + " \u25be";
+		if (!pillText.equals(coloringModePill.getText())) {
+			coloringModePill.setText(pillText);
+		}
+		String tipText = currentColoringMode.tooltipText(hasSummary);
+		if (!tipText.equals(coloringModeTooltip.getText())) {
+			coloringModeTooltip.setText(tipText);
+		}
+	}
+
+	List<RadioMenuItem> buildColoringModeMenuItems() {
+		List<ColoringMode> modes = ColoringModes.all();
+		List<RadioMenuItem> items = new ArrayList<>(modes.size());
+		ToggleGroup group = new ToggleGroup();
+		for (ColoringMode mode : modes) {
+			RadioMenuItem item = new RadioMenuItem(mode.displayName());
+			item.setToggleGroup(group);
+			item.setSelected(currentColoringMode != null && mode.id().equals(currentColoringMode.id()));
+			item.setOnAction(e -> {
+				emitUserAction("ModePill", "select-coloring");
+				setColoringMode(mode);
+			});
+			items.add(item);
+		}
+		return items;
+	}
+
+	void populateColoringModeMenu() {
+		List<MenuItem> entries = new ArrayList<>(buildColoringModeMenuItems());
+		String legend = currentColoringMode != null ? currentColoringMode.legend() : null;
+		if (legend != null && !legend.isBlank()) {
+			entries.add(new SeparatorMenuItem());
+			for (String rawLine : legend.strip().split("\\R")) {
+				String line = rawLine.strip();
+				if (!line.isEmpty()) {
+					MenuItem legendItem = new MenuItem(line);
+					legendItem.setDisable(true);
+					legendItem.getStyleClass().add("coloring-legend-item");
+					entries.add(legendItem);
+				}
+			}
+		}
+		coloringModeMenu.getItems().setAll(entries);
+	}
+
+	private void syncColoringModeMenuStylesheets() {
+		if (root.getScene() != null && coloringModeMenu.getScene() != null
+				&& !coloringModeMenu.getScene().getStylesheets().equals(root.getScene().getStylesheets())) {
+			coloringModeMenu.getScene().getStylesheets().setAll(root.getScene().getStylesheets());
+		}
+	}
+
+	void toggleColoringModeMenu() {
+		if (pathContextMenu.isShowing()) {
+			pathContextMenu.hide();
+		}
+		if (coloringModeMenu.isShowing()) {
+			coloringModeMenu.hide();
+			return;
+		}
+		populateColoringModeMenu();
+		if (root.getScene() == null || root.getScene().getWindow() == null || !root.getScene().getWindow().isShowing()) {
+			return;
+		}
+		syncColoringModeMenuStylesheets();
+		Bounds pillBounds = coloringModePill.localToScreen(coloringModePill.getBoundsInLocal());
+		if (pillBounds != null) {
+			coloringModeMenu.show(root, pillBounds.getMinX(), pillBounds.getMaxY() + 4.0);
+		} else {
+			coloringModeMenu.show(coloringModePill, Side.BOTTOM, 0, 4);
+		}
+	}
+
+	/** Test hook to drive hover-caption rendering across visualizations without synthetic window coordinates. */
+	void setHoverNodeForTest(DirectoryNode node) {
+		this.hoverNode = node;
+		redraw();
 	}
 
 	/**
@@ -2043,8 +2346,8 @@ public final class DiskView {
 	private void handleMouseMove(double mx, double my) {
 		if (scanRoot == null || currentVisualization.isAnimating())
 			return;
-		// Freeze the highlight while the path context menu is open so the sector under the right-click stays
-		// selected as the user moves the cursor over the menu items.
+		// Freeze the highlight while the path context menu is open so the sector under the
+		// right-click stays selected as the user moves the cursor over the menu items.
 		if (pathContextMenu.isShowing())
 			return;
 

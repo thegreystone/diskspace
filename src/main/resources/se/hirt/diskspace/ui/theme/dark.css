@@ -311,3 +311,8 @@
 .menu-item .label {
     -fx-text-fill: #EDEDED;
 }
+
+.menu-item.coloring-legend-item:disabled,
+.menu-item.coloring-legend-item:disabled .label {
+    -fx-opacity: 1.0;
+}

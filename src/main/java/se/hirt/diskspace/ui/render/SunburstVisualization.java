@@ -82,6 +82,7 @@ public final class SunburstVisualization implements Visualization {
 	private static final Font HUB_SUBTITLE_FONT = Font.font("Segoe UI", 11);
 	private static final Font HUB_PATH_FONT = Font.font("Segoe UI", 10);
 	private static final Font CENTER_FONT = Font.font("Segoe UI", 13);
+	private static final Font OVERLAY_FONT = Font.font("Segoe UI", 11);
 	private static final DirectoryNode SYNTHETIC_FREE_NODE = createSentinel("Free");
 	private static final DirectoryNode SYNTHETIC_RESERVED_NODE = createSentinel("Reserved");
 	private static final DirectoryNode SYNTHETIC_UNACCOUNTED_NODE = createSentinel("Other");
@@ -102,6 +103,8 @@ public final class SunburstVisualization implements Visualization {
 	// ---- host + colours -------------------------------------------------
 
 	private VisualizationHost host;
+	private Color cachedReasonSurface;
+	private Color cachedReasonBoxFill;
 
 	// ---- hit-test cache (populated during render, consumed during hitTest) ----
 
@@ -317,6 +320,7 @@ public final class SunburstVisualization implements Visualization {
 		}
 
 		drawHub(g, cx, cy, ctx);
+		drawReasonOverlay(g, w, h, ctx);
 	}
 
 	@Override
@@ -1314,6 +1318,35 @@ public final class SunburstVisualization implements Visualization {
 		g.setTextBaseline(VPos.CENTER);
 		g.setFont(CENTER_FONT);
 		g.fillText(text, cx, cy);
+	}
+
+	private void drawReasonOverlay(GraphicsContext g, double w, double h, RenderContext ctx) {
+		DirectoryNode hoverNode = ctx.hoverNode();
+		if (hoverNode == null || host == null)
+			return;
+		String reason = host.colors().reasonFor(hoverNode);
+		if (reason == null || reason.isBlank())
+			return;
+		String text = truncate(hoverNode.name(), 40) + "  \u2014  " + truncate(reason.strip(), 80);
+		g.setFont(OVERLAY_FONT);
+		double pad = 8;
+		double textW = Math.min(w - 24, 6.5 * text.length() + 2 * pad);
+		if (textW <= 2 * pad)
+			return;
+		double boxH = 22;
+		double boxX = 12;
+		double boxY = h - boxH - 12;
+		Color surface = host.scheme().surface();
+		if (surface != cachedReasonSurface || cachedReasonBoxFill == null) {
+			cachedReasonSurface = surface;
+			cachedReasonBoxFill = surface.deriveColor(0, 1, 1, 0.85);
+		}
+		g.setFill(cachedReasonBoxFill);
+		g.fillRoundRect(boxX, boxY, textW, boxH, 6, 6);
+		g.setFill(host.scheme().textPrimary());
+		g.setTextAlign(TextAlignment.LEFT);
+		g.setTextBaseline(VPos.CENTER);
+		g.fillText(text, boxX + pad, boxY + boxH / 2.0, textW - 2 * pad);
 	}
 
 	// ---- helpers --------------------------------------------------------

@@ -70,4 +70,22 @@ public interface NodeColorResolver {
 	/** Called once per live-scan tick so resolvers can drop caches for any top-level folder that just finalised. */
 	default void stabilizeFinalizedTopLevels() {
 	}
+
+	/**
+	 * Optional short summary shown on the view's coloring-mode pill alongside {@link ColoringMode#displayName()} (for
+	 * example {@code "42.1 GB"} in a reclaimable mode or {@code "+14.2 GB"} in a delta mode). Queried only when
+	 * refreshing UI labels, never in per-cell paint loops. Defaults to {@code null}.
+	 */
+	default String badgeSummary() {
+		return null;
+	}
+
+	/**
+	 * Optional short, single-line explanation of why {@code node} received its semantic colour (for example
+	 * {@code "Maven target/ (sibling pom.xml)"} or {@code "+4.2 GB since last scan"}). Queried only for the currently
+	 * hovered node when rendering hover feedback. Defaults to {@code null}.
+	 */
+	default String reasonFor(DirectoryNode node) {
+		return null;
+	}
 }

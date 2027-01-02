@@ -219,16 +219,21 @@ when a new tab is opened:
 public interface ColoringMode {
 	String id();                          // stable persistence key, kebab-case
 
-	String displayName();                 // appears in the Preferences picker
+	String displayName();                 // appears in Preferences and the top-right mode pill
 
-	String description();                 // one or two sentences, shown under the picker
+	String description();                 // one or two sentences, shown in Preferences and the pill tooltip
+
+	default String legend() {             // optional multi-line colour key appended to the mode-pill tooltip
+		return null;
+	}
 
 	NodeColorResolver createResolver(ColorScheme scheme, ToIntFunction<DirectoryNode> rankOf);
 }
 ```
 
 `se.hirt.diskspace.ui.render.NodeColorResolver` is the per-`DiskView` worker — it answers "what colour for this
-node?" and gets four optional lifecycle hooks (each with a default no-op) for cache invalidation:
+node?", gets four optional lifecycle hooks (each with a default no-op) for cache invalidation, and exposes two optional
+semantic-mode hooks (`badgeSummary` for the top-right mode pill and `reasonFor` for hover captions):
 
 ```java
 public interface NodeColorResolver {
@@ -244,6 +249,14 @@ public interface NodeColorResolver {
 	}
 
 	default void stabilizeFinalizedTopLevels() {
+	}
+
+	default String badgeSummary() {
+		return null;
+	}
+
+	default String reasonFor(DirectoryNode node) {
+		return null;
 	}
 }
 ```
