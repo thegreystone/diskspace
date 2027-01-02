@@ -55,6 +55,7 @@ import javafx.scene.control.SeparatorMenuItem;
 import javafx.scene.control.SplitPane;
 import javafx.scene.control.ToggleGroup;
 import javafx.scene.control.Tooltip;
+import javafx.scene.input.ContextMenuEvent;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.input.MouseButton;
@@ -239,6 +240,7 @@ public final class DiskView {
 	private DirectoryNode viewRoot;
 	private DirectoryNode hoverNode;
 	private boolean dismissedMenuOnPress;
+	private boolean suppressContextMenuForDismissingPress;
 	private boolean hoveringHub;
 	private boolean hoveringFreeSpace;
 	private boolean hoveringReserved;
@@ -484,11 +486,12 @@ public final class DiskView {
 		canvas.heightProperty().addListener((o, a, b) -> redrawWith("resize"));
 		canvas.setOnMouseMoved(e -> handleMouseMove(e.getX(), e.getY()));
 		canvas.setOnMouseExited(e -> {
-			// While a popup menu is up, keep the hovered sector visually pinned —
+			// While the path context menu is up, keep the hovered sector visually pinned —
 			// the popup window's bounds steal mouse-exit events from the canvas as the cursor
 			// crosses onto the menu, and clearing hover state here would make the highlight
-			// disappear the moment the user moves toward an action.
-			if (pathContextMenu.isShowing() || coloringModeMenu.isShowing())
+			// disappear the moment the user moves toward an action. The coloring-mode picker
+			// does not act on the hovered sector, so let canvas exit clear hover normally.
+			if (pathContextMenu.isShowing())
 				return;
 			hoverNode = null;
 			hoveringHub = false;
@@ -567,6 +570,10 @@ public final class DiskView {
 			} else if (e.getCode() == KeyCode.C && !e.isShiftDown() && !e.isShortcutDown() && !e.isAltDown()) {
 				emitUserAction("C", "cycle-coloring");
 				cycleColoringMode();
+				e.consume();
+			} else if (e.getCode() == KeyCode.T && !e.isShiftDown() && !e.isShortcutDown() && !e.isAltDown()) {
+				emitUserAction("T", "toggle-theme");
+				Theme.toggle();
 				e.consume();
 			}
 		});
@@ -720,6 +727,7 @@ public final class DiskView {
 			boolean dismissedPathMenu = pathContextMenu.isShowing();
 			boolean dismissedColorMenu = coloringModeMenu.isShowing();
 			dismissedMenuOnPress = dismissedPathMenu || dismissedColorMenu;
+			suppressContextMenuForDismissingPress = dismissedMenuOnPress;
 			if (dismissedPathMenu) {
 				pathContextMenu.hide();
 			}
@@ -730,11 +738,22 @@ public final class DiskView {
 				e.consume();
 			}
 		});
-		root.addEventFilter(MouseEvent.MOUSE_RELEASED, e -> {
-			if (dismissedMenuOnPress) {
+		root.addEventFilter(ContextMenuEvent.CONTEXT_MENU_REQUESTED, e -> {
+			if (suppressContextMenuForDismissingPress) {
+				suppressContextMenuForDismissingPress = false;
 				e.consume();
-				// Fallback reset if the pointer was dragged off-target and no MOUSE_CLICKED is synthesized.
-				Platform.runLater(() -> dismissedMenuOnPress = false);
+			}
+		});
+		root.addEventFilter(MouseEvent.MOUSE_RELEASED, e -> {
+			if (dismissedMenuOnPress || suppressContextMenuForDismissingPress) {
+				if (dismissedMenuOnPress) {
+					e.consume();
+				}
+				// Fallback reset after any synchronous MOUSE_CLICKED / CONTEXT_MENU_REQUESTED dispatch completes.
+				Platform.runLater(() -> {
+					dismissedMenuOnPress = false;
+					suppressContextMenuForDismissingPress = false;
+				});
 			}
 		});
 		root.addEventFilter(MouseEvent.MOUSE_CLICKED, e -> {
@@ -886,6 +905,18 @@ public final class DiskView {
 
 	ColoringMode currentColoringMode() {
 		return currentColoringMode;
+	}
+
+	DirectoryNode hoverNodeForTest() {
+		return hoverNode;
+	}
+
+	Canvas canvasForTest() {
+		return canvas;
+	}
+
+	boolean isPathContextMenuShowingForTest() {
+		return pathContextMenu.isShowing();
 	}
 
 	private void setScanning(boolean scanning) {
@@ -2012,6 +2043,7 @@ public final class DiskView {
 		}
 		nodeColors = fresh;
 		refreshColoringModePill();
+		syncColoringModeMenuStylesheets();
 		if (coloringModeMenu.isShowing()) {
 			populateColoringModeMenu();
 		}
@@ -2146,11 +2178,19 @@ public final class DiskView {
 				if (!line.isEmpty()) {
 					MenuItem legendItem = new MenuItem(line);
 					legendItem.setDisable(true);
+					legendItem.getStyleClass().add("coloring-legend-item");
 					entries.add(legendItem);
 				}
 			}
 		}
 		coloringModeMenu.getItems().setAll(entries);
+	}
+
+	private void syncColoringModeMenuStylesheets() {
+		if (root.getScene() != null && coloringModeMenu.getScene() != null
+				&& !coloringModeMenu.getScene().getStylesheets().equals(root.getScene().getStylesheets())) {
+			coloringModeMenu.getScene().getStylesheets().setAll(root.getScene().getStylesheets());
+		}
 	}
 
 	void toggleColoringModeMenu() {
@@ -2165,7 +2205,7 @@ public final class DiskView {
 		if (root.getScene() == null || root.getScene().getWindow() == null || !root.getScene().getWindow().isShowing()) {
 			return;
 		}
-		coloringModeMenu.getScene().getStylesheets().setAll(root.getScene().getStylesheets());
+		syncColoringModeMenuStylesheets();
 		Bounds pillBounds = coloringModePill.localToScreen(coloringModePill.getBoundsInLocal());
 		if (pillBounds != null) {
 			coloringModeMenu.show(root, pillBounds.getMinX(), pillBounds.getMaxY() + 4.0);
@@ -2306,9 +2346,9 @@ public final class DiskView {
 	private void handleMouseMove(double mx, double my) {
 		if (scanRoot == null || currentVisualization.isAnimating())
 			return;
-		// Freeze the highlight while a popup menu is open so the sector under the click stays
-		// selected as the user moves the cursor over the menu items.
-		if (pathContextMenu.isShowing() || coloringModeMenu.isShowing())
+		// Freeze the highlight while the path context menu is open so the sector under the
+		// right-click stays selected as the user moves the cursor over the menu items.
+		if (pathContextMenu.isShowing())
 			return;
 
 		boolean wasHub = hoveringHub;

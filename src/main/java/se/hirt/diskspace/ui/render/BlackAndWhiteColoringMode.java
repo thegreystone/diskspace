@@ -37,12 +37,13 @@ import java.util.Map;
 import java.util.function.ToIntFunction;
 
 /**
- * Test / accent-only colouring: folders render in grayscale, single large files in bright red, and "Smaller files"
- * aggregates in orange. Lets users spot heavy hitters at a glance without folder hues distracting from them.
+ * Test / accent-only colouring: folders render in grayscale, individually displayed files in bright red, and
+ * "Smaller files" aggregates in orange. Lets users spot heavy hitters at a glance without folder hues distracting from
+ * them.
  */
 public final class BlackAndWhiteColoringMode implements ColoringMode {
 
-	private static final Color LARGE_FILE_RED = Color.web("#E63946");
+	private static final Color INDIVIDUAL_FILE_RED = Color.web("#E63946");
 	private static final Color SMALLER_FILES_ORANGE = Color.web("#F2A055");
 
 	@Override
@@ -107,7 +108,7 @@ public final class BlackAndWhiteColoringMode implements ColoringMode {
 				return scheme.surface();
 			// File sectors may belong only to the current view. Keep them out of the scan cache.
 			if (node.isFileSector())
-				return node.path() == null ? SMALLER_FILES_ORANGE : LARGE_FILE_RED;
+				return node.path() == null ? SMALLER_FILES_ORANGE : INDIVIDUAL_FILE_RED;
 			Color cached = cache.get(node);
 			if (cached != null)
 				return cached;

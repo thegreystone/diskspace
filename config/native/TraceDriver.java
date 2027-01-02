@@ -36,6 +36,7 @@ import javafx.scene.Scene;
 import javafx.scene.canvas.Canvas;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
+import javafx.scene.control.ContextMenu;
 import javafx.scene.control.DialogPane;
 import javafx.scene.control.Label;
 import javafx.scene.control.Tab;
@@ -240,15 +241,22 @@ public final class TraceDriver {
 				EventTarget target = scene.getFocusOwner() != null ? scene.getFocusOwner() : scene.getRoot();
 				Event.fireEvent(target, new KeyEvent(KeyEvent.KEY_PRESSED, "C", KeyCode.C.getName(),
 						KeyCode.C, true, false, false, false));
+				if (Window.getWindows().stream().noneMatch(w -> w instanceof ContextMenu && w.isShowing())) {
+					throw new IllegalStateException("Coloring mode picker did not open on Shift+C");
+				}
 			});
 			settle(300);
 			step("dismiss coloring mode pill popup", () -> {
 				for (Node n : visibleNodes()) {
 					if (n instanceof Button b && b.getText() != null && b.getText().endsWith("\u25be")) {
 						b.fire();
+						if (Window.getWindows().stream().anyMatch(w -> w instanceof ContextMenu && w.isShowing())) {
+							throw new IllegalStateException("Coloring mode picker remained open after dismissal");
+						}
 						return;
 					}
 				}
+				throw new IllegalStateException("Coloring mode pill button did not appear");
 			});
 			settle(200);
 

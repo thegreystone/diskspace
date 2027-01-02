@@ -30,10 +30,12 @@ package se.hirt.diskspace.ui;
 
 import javafx.event.Event;
 import javafx.scene.Node;
+import javafx.scene.Parent;
 import javafx.scene.Scene;
 import javafx.scene.control.Label;
 import javafx.scene.control.MenuItem;
 import javafx.scene.control.RadioMenuItem;
+import javafx.scene.input.ContextMenuEvent;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
 import javafx.scene.input.MouseButton;
@@ -44,6 +46,7 @@ import javafx.stage.Stage;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import se.hirt.diskspace.App;
 import se.hirt.diskspace.model.DirectoryNode;
 import se.hirt.diskspace.model.StorageProfile;
 import se.hirt.diskspace.model.Volume;
@@ -64,6 +67,8 @@ import java.util.function.ToIntFunction;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static se.hirt.diskspace.ui.FxTestSupport.onFxThread;
 
@@ -283,6 +288,7 @@ class ColoringModePillTest {
 
 		// Built-in modes carry non-blank descriptions and legends.
 		assertTrue(new ClassicColoringMode().tooltipText(null).contains("Color key:"));
+		assertTrue(new BlackAndWhiteColoringMode().description().contains("Individually displayed files"));
 		assertTrue(new BlackAndWhiteColoringMode().tooltipText(null).contains("Color key:"));
 	}
 
@@ -299,7 +305,10 @@ class ColoringModePillTest {
 				root.markDone();
 				root.sortBySizeRecursive();
 
+				String darkCss = App.class.getResource(ColorScheme.DARK.stylesheet()).toExternalForm();
+				String lightCss = App.class.getResource(ColorScheme.LIGHT.stylesheet()).toExternalForm();
 				Scene scene = new Scene(new StackPane(view.getRoot()), 900, 620);
+				scene.getStylesheets().setAll(darkCss);
 				stage.setScene(scene);
 				stage.show();
 				view.getRoot().applyCss();
@@ -315,11 +324,24 @@ class ColoringModePillTest {
 				view.contentsPane().table().requestFocus();
 				assertEquals(view.contentsPane().table(), scene.getFocusOwner());
 
-				// Shift+C opens the picker popup and populates disabled color-key legend items at the bottom.
+				// Shift+C opens the picker popup and populates disabled color-key legend items at full 1.0 opacity.
 				Event.fireEvent(view.contentsPane().table(), shiftKeyPressed(KeyCode.C));
 				assertTrue(view.coloringModeMenu().isShowing(), "Shift+C must open the coloring-mode picker");
 				assertTrue(view.coloringModeMenu().getItems().stream()
-						.anyMatch(i -> i.isDisable() && i.getText() != null && i.getText().contains("12-hue palette")));
+						.anyMatch(i -> i.isDisable() && i.getStyleClass().contains("coloring-legend-item")
+								&& i.getText() != null && i.getText().contains("12-hue palette")));
+				assertEquals(List.of(darkCss), view.coloringModeMenu().getScene().getStylesheets());
+				assertLegendItemsFullOpacity(view.coloringModeMenu().getScene().getRoot());
+
+				// Switching themes while the picker is open updates the popup stylesheets live and keeps legend opacity 1.0.
+				scene.getStylesheets().setAll(lightCss);
+				view.applyTheme(ColorScheme.LIGHT);
+				assertEquals(List.of(lightCss), view.coloringModeMenu().getScene().getStylesheets(),
+						"applyTheme must update open coloring picker stylesheets");
+				assertLegendItemsFullOpacity(view.coloringModeMenu().getScene().getRoot());
+				scene.getStylesheets().setAll(darkCss);
+				view.applyTheme(ColorScheme.DARK);
+				assertEquals(List.of(darkCss), view.coloringModeMenu().getScene().getStylesheets());
 
 				// Selecting Black & White updates the mode and keeps table focus intact.
 				RadioMenuItem bwRadio = view.coloringModeMenu().getItems().stream()
@@ -378,6 +400,32 @@ class ColoringModePillTest {
 				assertFalse(view.coloringModeMenu().isShowing(),
 						"Clicking the mode pill while the picker is open must close it without re-opening");
 				assertEquals(view.contentsPane().table(), scene.getFocusOwner());
+
+				// Opening the picker with Shift+C while hovering a sector, leaving the canvas, and closing with Esc
+				// clears hoverNode instead of leaving a stale highlight/caption.
+				view.setHoverNodeForTest(child);
+				assertSame(child, view.hoverNodeForTest());
+				Event.fireEvent(view.contentsPane().table(), shiftKeyPressed(KeyCode.C));
+				assertTrue(view.coloringModeMenu().isShowing());
+				Event.fireEvent(view.canvasForTest(), new MouseEvent(MouseEvent.MOUSE_EXITED, -1, -1, -1, -1,
+						MouseButton.NONE, 0, false, false, false, false, false, false, false, false, false, true, null));
+				Event.fireEvent(view.coloringModeMenu().getScene(), keyPressed(KeyCode.ESCAPE));
+				assertFalse(view.coloringModeMenu().isShowing());
+				assertNull(view.hoverNodeForTest(),
+						"Leaving the canvas while the coloring picker is open must clear hoverNode");
+
+				// Right-clicking to dismiss the coloring picker must consume CONTEXT_MENU_REQUESTED so pathContextMenu stays hidden.
+				Event.fireEvent(view.contentsPane().table(), shiftKeyPressed(KeyCode.C));
+				assertTrue(view.coloringModeMenu().isShowing());
+				Event.fireEvent(view.canvasForTest(), new MouseEvent(MouseEvent.MOUSE_PRESSED, 10, 10, 100, 100,
+						MouseButton.SECONDARY, 1, false, false, false, false, false, false, true, false, true, true, null));
+				assertFalse(view.coloringModeMenu().isShowing());
+				Event.fireEvent(view.canvasForTest(), new MouseEvent(MouseEvent.MOUSE_RELEASED, 10, 10, 100, 100,
+						MouseButton.SECONDARY, 1, false, false, false, false, false, false, false, false, true, true, null));
+				Event.fireEvent(view.canvasForTest(), new ContextMenuEvent(ContextMenuEvent.CONTEXT_MENU_REQUESTED,
+						10, 10, 100, 100, false, null));
+				assertFalse(view.isPathContextMenuShowingForTest(),
+						"Secondary-click dismissal of coloring picker must not open pathContextMenu");
 			} finally {
 				view.shutdown();
 				stage.hide();
@@ -416,5 +464,20 @@ class ColoringModePillTest {
 				MouseButton.PRIMARY, 1, false, false, false, false, false, false, false, false, false, true, null));
 		Event.fireEvent(target, new MouseEvent(MouseEvent.MOUSE_CLICKED, 5, 5, 5, 5,
 				MouseButton.PRIMARY, 1, false, false, false, false, false, false, false, false, false, true, null));
+	}
+
+	private static void assertLegendItemsFullOpacity(Parent menuRoot) {
+		menuRoot.applyCss();
+		menuRoot.layout();
+		Set<Node> legendRows = menuRoot.lookupAll(".coloring-legend-item");
+		assertFalse(legendRows.isEmpty(), "Expected styled .coloring-legend-item rows in popup scene");
+		for (Node row : legendRows) {
+			assertEquals(1.0, row.getOpacity(), 1e-6, "Legend row container must render at full 1.0 opacity");
+			Set<Node> labels = row.lookupAll(".label");
+			assertFalse(labels.isEmpty(), "Legend row must contain a .label child");
+			for (Node label : labels) {
+				assertEquals(1.0, label.getOpacity(), 1e-6, "Legend row .label child must render at full 1.0 opacity");
+			}
+		}
 	}
 }
